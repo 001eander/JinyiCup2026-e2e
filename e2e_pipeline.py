@@ -283,12 +283,19 @@ def predict_factor(datasources, start_date, end_date, model_path, hp=None, log=p
                 acc += m(xt).cpu().numpy()
         scores[i] = pd.Series(acc / len(models)).rank(pct=True).to_numpy()
     rows = []
-    sdate = sec["date"].to_numpy()
-    sinst = sec["instrument"].to_numpy()
-    for i in np.where(valid)[0]:
-        rows.append(pd.DataFrame({"date": np.full(len(sinst), sdate[i], dtype="datetime64[ns]"),
-                                  "instrument": sinst, "factor": scores[i]}))
-    out = pd.concat(rows, ignore_index=True)
+    sec = sec.reset_index(drop=True)
+    dates = sec["date"].to_numpy()
+    di = pd.Series(np.arange(len(pd.Index(dates).unique())), index=pd.Index(dates).unique())
+    ii = pd.Series(np.arange(len(insts)), index=insts)
+    d_row = di.reindex(dates).to_numpy()
+    i_row = ii.reindex(sec["instrument"]).to_numpy()
+    keep = np.isfinite(d_row) & np.isfinite(i_row)
+    keep &= valid[np.nan_to_num(d_row, nan=0).astype(int)]
+    d_ok = d_row[keep].astype(int)
+    i_ok = i_row[keep].astype(int)
+    out = pd.DataFrame({"date": dates[keep],
+                        "instrument": sec["instrument"].to_numpy()[keep],
+                        "factor": scores[d_ok, i_ok]})
     out = out.dropna(subset=["factor"]).drop_duplicates(["date", "instrument"])
     log(f"因子输出 rows={len(out)} sections={out['date'].nunique()}")
     return out.sort_values(["date", "instrument"]).reset_index(drop=True)
