@@ -73,7 +73,7 @@ if a.rebuild or not os.path.exists(fX):
     Y = np.full((len(sec), len(insts)), np.nan, dtype=np.float32)
     for csd, ced in chunks:
         lb = dai.query(f"SELECT date, instrument, vwap_return FROM {_table(ds, 'vwap')}",
-                       filters={"date": [csd, ced]}).df()
+                       filters={"date": [csd, ced], "instrument": insts}).df()
         lb["date"] = pd.to_datetime(lb["date"])
         p = pos.reindex(pd.MultiIndex.from_arrays([lb["date"], lb["instrument"]])).to_numpy()
         k = ii.reindex(lb["instrument"]).to_numpy()

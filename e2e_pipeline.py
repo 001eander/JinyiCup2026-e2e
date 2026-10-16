@@ -174,7 +174,7 @@ def train_and_save(datasources, model_path=None, hp=None, val_start="2022-01-01"
     log(f"bars {len(bars)} source={src} instruments={len(insts)} 区间 {sd}~{data_end}")
     X, sec, sec_tidx = build_tensor(bars, sec, insts)
     lb = dai.query(f"SELECT date, instrument, vwap_return FROM {_table(datasources, 'vwap')}",
-                   filters={"date": [sd, data_end]}).df()
+                   filters={"date": [sd, data_end], "instrument": insts}).df()
     Y = make_targets(lb, sec, insts)
     Yr, Yz = _ranks(Y)
     valid = np.isfinite(sec_tidx) & (sec_tidx >= cfg["seq_len"] - 1)
