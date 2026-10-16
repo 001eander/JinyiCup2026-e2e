@@ -1,0 +1,177 @@
+"""端到端模型训练 (单一特征来源)。
+
+张量由 e2e_pipeline.load_bars + build_tensor 构建, 与推理路径共用同一份特征实现,
+因此训练时的输入分布与 predict_factor 完全一致。
+
+用法:
+  python scripts/train_e2e.py --train_end "2021-12-31 23:59:59" --val_start 2022-01-01 --val_end 2022-03-01
+首次运行会构建并缓存张量到 --tensor_dir, 之后复用。
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+
+import numpy as np
+import pandas as pd
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from e2e_model import SEQ_LEN, SeqModel, save_weights  # noqa: E402
+from e2e_pipeline import (DEFAULTS, build_tensor, load_bars, make_targets,  # noqa: E402
+                          section_frame, _ranks, _table)
+
+p = argparse.ArgumentParser()
+p.add_argument("--tensor_dir", default="/tmp/ds2")
+p.add_argument("--data_start", default="2020-01-01 00:00:00")
+p.add_argument("--data_end", default="2022-12-31 23:59:59")
+p.add_argument("--train_end", default="2021-12-31 23:59:59")
+p.add_argument("--val_start", default="2022-01-01")
+p.add_argument("--val_end", default="2022-03-01")
+p.add_argument("--buffer_days", type=int, default=20)
+p.add_argument("--L", type=int, default=SEQ_LEN)
+p.add_argument("--d", type=int, default=64)
+p.add_argument("--layers", type=int, default=2)
+p.add_argument("--drop", type=float, default=0.2)
+p.add_argument("--w_mse", type=float, default=1.0)
+p.add_argument("--w_to", type=float, default=0.3)
+p.add_argument("--epochs", type=int, default=8)
+p.add_argument("--steps", type=int, default=400)
+p.add_argument("--ksec", type=int, default=8)
+p.add_argument("--lr", type=float, default=1e-3)
+p.add_argument("--seeds", default="0,1,2")
+p.add_argument("--out", default="/tmp/transformer_model.json")
+p.add_argument("--factor_csv", default="/tmp/factor_e2e.csv")
+p.add_argument("--rebuild", action="store_true")
+a = p.parse_args()
+seeds = [int(s) for s in a.seeds.split(",")]
+print("config", vars(a), flush=True)
+
+os.makedirs(a.tensor_dir, exist_ok=True)
+fX = os.path.join(a.tensor_dir, "X.npy")
+if a.rebuild or not os.path.exists(fX):
+    t0 = time.time()
+    ds = dict(DEFAULTS)
+    insts = sorted(section_frame(ds, a.data_start, a.data_end, None)["instrument"].unique().tolist())
+    sec = section_frame(ds, a.data_start, a.data_end, insts)
+    buf = (pd.Timestamp(a.data_start) - pd.Timedelta(days=a.buffer_days)).strftime("%Y-%m-%d")
+    bars, src = load_bars(ds, buf, a.data_end, insts)
+    print(f"bars {len(bars)} source={src} instruments={len(insts)} {time.time()-t0:.0f}s", flush=True)
+    X, sec, sec_tidx = build_tensor(bars, sec, insts)
+    del bars
+    lb = dai_ok = None
+    import dai  # noqa: E402
+    lb = dai.query(f"SELECT date, instrument, vwap_return FROM {_table(ds, 'vwap')}",
+                   filters={"date": [a.data_start, a.data_end]}).df()
+    Y = make_targets(lb, sec, insts)
+    np.save(fX, X)
+    np.save(os.path.join(a.tensor_dir, "Y.npy"), Y)
+    pd.to_datetime(sec["date"]).to_numpy().astype("datetime64[ns]").tofile(os.path.join(a.tensor_dir, "sec_t.npy"))
+    np.save(os.path.join(a.tensor_dir, "insts.npy"), np.array(insts))
+    np.save(os.path.join(a.tensor_dir, "sec_tidx.npy"), sec_tidx)
+    print(f"tensor {X.shape} {X.nbytes/1e6:.0f}MB {time.time()-t0:.0f}s", flush=True)
+
+X = np.load(fX, mmap_mode="r")
+Y = np.load(os.path.join(a.tensor_dir, "Y.npy"))
+insts = np.load(os.path.join(a.tensor_dir, "insts.npy"))
+sec_t = pd.to_datetime(np.fromfile(os.path.join(a.tensor_dir, "sec_t.npy"), dtype="datetime64[ns]"))
+sec_tidx = np.load(os.path.join(a.tensor_dir, "sec_tidx.npy"))
+T, N, F = X.shape
+print("X", X.shape, flush=True)
+
+Yr, Yz = _ranks(Y)
+valid = sec_tidx >= a.L - 1
+tr = np.where(valid & (sec_t < a.train_end))[0]
+va = np.where(valid & (sec_t >= a.val_start) & (sec_t <= a.val_end))[0]
+tr_sub = tr[np.linspace(0, len(tr) - 1, 40).astype(int)]
+print("train", len(tr), "valid", len(va), flush=True)
+
+dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def tensors(i):
+    t = int(sec_tidx[i])
+    x = np.ascontiguousarray(X[t - a.L + 1:t + 1].transpose(1, 0, 2))
+    r = torch.from_numpy(Yr[i]).to(dev)
+    z = torch.from_numpy(Yz[i]).to(dev)
+    return torch.from_numpy(x).to(dev), torch.nan_to_num(r), torch.nan_to_num(z), torch.isfinite(r)
+
+
+def predict(model, secs):
+    model.eval()
+    out = []
+    with torch.no_grad():
+        for i in secs:
+            x, _, _, _ = tensors(i)
+            out.append(model(x).cpu().numpy())
+    return np.stack(out)
+
+
+def ic_ir(P, secs):
+    ics = []
+    for j, i in enumerate(secs):
+        ok = np.isfinite(Yr[i])
+        if ok.sum() < 50:
+            continue
+        pp = pd.Series(P[j][ok]).rank().to_numpy()
+        yy = pd.Series(Yr[i][ok]).rank().to_numpy()
+        ics.append(np.corrcoef(pp, yy)[0, 1])
+    ics = np.array(ics)
+    return float(ics.mean()), float(ics.mean() / (ics.std() + 1e-12))
+
+
+models = []
+for seed in seeds:
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    model = SeqModel(seq_len=a.L, d_model=a.d, nhead=4, nlayers=a.layers, dropout=a.drop).to(dev)
+    opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, a.epochs * a.steps)
+    starts = np.arange(len(tr) - a.ksec)
+    best = (-9, None)
+    for ep in range(a.epochs):
+        model.train()
+        rng = np.random.default_rng(seed * 100 + ep)
+        pick = rng.choice(starts, size=min(a.steps, len(starts)), replace=False)
+        tot = 0.0
+        for st in pick:
+            chunk = tr[st:st + a.ksec]
+            xs, rs, zs, ms = zip(*[tensors(i) for i in chunk])
+            xs = torch.stack(xs); rs = torch.stack(rs); zs = torch.stack(zs); ms = torch.stack(ms)
+            pred = model(xs)
+            pc = pred - (pred * ms).sum(1, keepdim=True) / ms.sum(1, keepdim=True).clamp(min=1)
+            yc = rs - (rs * ms).sum(1, keepdim=True) / ms.sum(1, keepdim=True).clamp(min=1)
+            num = (pc * yc * ms).sum(1)
+            den = (pc.pow(2) * ms).sum(1).sqrt() * (yc.pow(2) * ms).sum(1).sqrt() + 1e-6
+            loss = (1 - num / den).mean() + a.w_mse * ((pred - zs) ** 2 * ms).sum() / ms.sum().clamp(min=1)
+            if a.w_to > 0 and a.ksec > 1:
+                scale = pred.std(1, keepdim=True).clamp(min=1e-6)
+                loss = loss + a.w_to * ((pred[1:] - pred[:-1]).abs() * ms[1:] / scale[1:]).sum() / ms[1:].sum().clamp(min=1)
+            opt.zero_grad(); loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step(); sched.step()
+            tot += float(loss)
+        ic, ir = ic_ir(predict(model, va), va)
+        tric, _ = ic_ir(predict(model, tr_sub), tr_sub)
+        print("seed %d epoch %d loss %.4f trainIC %.4f valIC %.4f valIR %.3f" % (seed, ep + 1, tot / len(pick), tric, ic, ir), flush=True)
+        if ir > best[0]:
+            best = (ir, {k: v.detach().cpu().clone() for k, v in model.state_dict().items()})
+    model.load_state_dict(best[1])
+    models.append(model)
+    ic, ir = ic_ir(predict(model, va), va)
+    print("seed %d best valIC %.4f valIR %.3f" % (seed, ic, ir), flush=True)
+
+mats = [pd.DataFrame(predict(m, va)).rank(axis=1, pct=True).to_numpy() for m in models]
+P = np.mean(mats, axis=0)
+ic, ir = ic_ir(P, va)
+print("ENSEMBLE valIC %.4f valIR %.3f n=%d" % (ic, ir, len(va)), flush=True)
+
+save_weights(models, a.out, extra={"hp": {k: v for k, v in vars(a).items()}, "val_ic": ic, "val_ir": ir})
+print("weights ->", a.out, os.path.getsize(a.out) / 1e6, "MB", flush=True)
+
+rows = [pd.DataFrame({"date": sec_t[i], "instrument": insts, "factor": P[j]}) for j, i in enumerate(va)]
+f = pd.concat(rows, ignore_index=True)
+f.to_csv(a.factor_csv, index=False)
+print("factor ->", a.factor_csv, len(f), flush=True)
