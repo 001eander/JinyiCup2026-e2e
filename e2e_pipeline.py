@@ -111,15 +111,14 @@ def build_tensor(bars, sec, insts):
     times = np.sort(pd.Index(bars["date"].unique()).values)
     tidx = pd.Series(np.arange(len(times)), index=pd.Index(times))
     iidx = pd.Series(np.arange(len(insts)), index=pd.Index(insts))
-    fcols = feat[FEATS].to_numpy(dtype=np.float64)
+    fcols = feat[FEATS].to_numpy(dtype=np.float32)
     fcols[~np.isfinite(fcols)] = np.nan
     ri = feat["date"].map(tidx).to_numpy()
     ci = feat["instrument"].map(iidx)
     keep = ci.notna().to_numpy()
     del feat
     X = np.full((len(times), len(insts), len(FEATS)), np.nan, dtype=np.float32)
-    X[ri[keep], ci.to_numpy()[keep].astype(int), :] = fcols[keep].astype(np.float32)
-    del fcols
+    X[ri[keep], ci.to_numpy()[keep].astype(int), :] = fcols[keep]
     chunk = 512
     for i in range(0, len(times), chunk):
         blk = X[i:i + chunk]

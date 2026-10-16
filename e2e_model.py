@@ -128,7 +128,7 @@ def build_bar_features(bars: pd.DataFrame) -> pd.DataFrame:
     f["volsd"] = _prev_std(g, "close", 8) / c
     f["relhigh"] = c / (g["close"].transform(lambda s: s.shift(1).rolling(8, min_periods=2).max()) + 1e-9)
     f["rvol"] = b["volume"] / (_prev_mean(g, "volume", 8) ** 2 + 1e-9)
-    out = pd.DataFrame({k: np.asarray(v, dtype=np.float64) for k, v in f.items()})[FEATS]
+    out = pd.DataFrame({k: np.asarray(v, dtype=np.float32) for k, v in f.items()})[FEATS]
     return pd.concat([b[["date", "instrument"]].reset_index(drop=True), out], axis=1)
 
 
