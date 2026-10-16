@@ -103,7 +103,10 @@ def _agg_from_1m(datasources, sd, ed, insts):
 
 
 def build_tensor(bars, sec, insts):
-    """稠密张量 [T, N, F] (按截面时点横截面标准化) 与截面到时间轴的映射。"""
+    """稠密张量 [T, N, F] (按截面时点横截面标准化) 与截面到时间轴的映射。
+
+    标准化按时间分块进行, 避免在大区间上多占一份完整副本的内存。
+    """
     feat = build_bar_features(bars)
     times = np.sort(pd.Index(bars["date"].unique()).values)
     tidx = pd.Series(np.arange(len(times)), index=pd.Index(times))
@@ -113,9 +116,18 @@ def build_tensor(bars, sec, insts):
     ri = feat["date"].map(tidx).to_numpy()
     ci = feat["instrument"].map(iidx)
     keep = ci.notna().to_numpy()
+    del feat
     X = np.full((len(times), len(insts), len(FEATS)), np.nan, dtype=np.float32)
     X[ri[keep], ci.to_numpy()[keep].astype(int), :] = fcols[keep].astype(np.float32)
-    X = cs_normalize_per_time(X)
+    del fcols
+    chunk = 512
+    for i in range(0, len(times), chunk):
+        blk = X[i:i + chunk]
+        mu = np.nanmean(blk, axis=1, keepdims=True)
+        sd = np.nanstd(blk, axis=1, keepdims=True)
+        blk -= mu
+        blk /= (sd + 1e-6)
+        np.nan_to_num(blk, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
     sec_t = sec["date"].to_numpy()
     sec_tidx = np.searchsorted(times, sec_t, side="right") - 1
     return X, sec, sec_tidx
@@ -155,14 +167,15 @@ def train_and_save(datasources, model_path=None, hp=None, val_start="2022-01-01"
     cfg.update(hp or {})
     model_path = model_path or os.path.join(os.path.dirname(os.path.abspath(__file__)), "transformer_model.json")
     sd, ed = cfg["train_start"], cfg["train_end"]
+    data_end = cfg.get("data_end") or max(pd.Timestamp(ed), pd.Timestamp(val_end)).strftime("%Y-%m-%d %H:%M:%S")
     buf = (pd.Timestamp(sd) - pd.Timedelta(days=cfg["buffer_days"])).strftime("%Y-%m-%d")
-    insts = sorted(section_frame(datasources, sd, ed, None)["instrument"].unique().tolist())
-    sec = section_frame(datasources, sd, ed, insts)
-    bars, src = load_bars(datasources, buf, ed, insts)
-    log(f"bars {len(bars)} source={src} instruments={len(insts)}")
+    insts = sorted(section_frame(datasources, sd, data_end, None)["instrument"].unique().tolist())
+    sec = section_frame(datasources, sd, data_end, insts)
+    bars, src = load_bars(datasources, buf, data_end, insts)
+    log(f"bars {len(bars)} source={src} instruments={len(insts)} 区间 {sd}~{data_end}")
     X, sec, sec_tidx = build_tensor(bars, sec, insts)
     lb = dai.query(f"SELECT date, instrument, vwap_return FROM {_table(datasources, 'vwap')}",
-                   filters={"date": [sd, ed]}).df()
+                   filters={"date": [sd, data_end]}).df()
     Y = make_targets(lb, sec, insts)
     Yr, Yz = _ranks(Y)
     valid = np.isfinite(sec_tidx) & (sec_tidx >= cfg["seq_len"] - 1)
