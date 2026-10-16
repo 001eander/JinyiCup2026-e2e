@@ -95,9 +95,19 @@ if a.rebuild or not os.path.exists(fX):
         X.flush()
         print(f"chunk {csd[:4]} rows {len(r)} {time.time()-t0:.0f}s", flush=True)
     del X
-    lb = dai.query(f"SELECT date, instrument, vwap_return FROM {_table(ds, 'vwap')}",
-                   filters={"date": [a.data_start, a.data_end]}).df()
-    Y = make_targets(lb, sec, insts)
+    key = pd.MultiIndex.from_arrays([pd.to_datetime(sec["date"]), sec["instrument"]])
+    pos = pd.Series(np.arange(len(sec)), index=key)
+    Y = np.full((len(sec), len(insts)), np.nan, dtype=np.float32)
+    for csd, ced in chunks:
+        lb = dai.query(f"SELECT date, instrument, vwap_return FROM {_table(ds, 'vwap')}",
+                       filters={"date": [csd, ced]}).df()
+        lb["date"] = pd.to_datetime(lb["date"])
+        p = pos.reindex(pd.MultiIndex.from_arrays([lb["date"], lb["instrument"]])).to_numpy()
+        k = ii.reindex(lb["instrument"]).to_numpy()
+        ok = np.isfinite(p) & np.isfinite(k) & lb["vwap_return"].notna().to_numpy()
+        Y[p[ok].astype(int), k[ok].astype(int)] = lb["vwap_return"].to_numpy()[ok].astype(np.float32)
+        del lb
+        print(f"labels {csd[:4]} -> {int(ok.sum())}", flush=True)
     np.save(os.path.join(a.tensor_dir, "Y.npy"), Y)
     pd.to_datetime(sec["date"]).to_numpy().astype("datetime64[ns]").tofile(os.path.join(a.tensor_dir, "sec_t.npy"))
     np.save(os.path.join(a.tensor_dir, "insts.npy"), np.array(insts))
