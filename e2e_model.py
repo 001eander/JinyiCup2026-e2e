@@ -72,6 +72,13 @@ def _prev_std(g, col, w):
     return g[col].transform(lambda s: s.shift(1).rolling(w, min_periods=min(3, w)).std())
 
 
+def _prev_mean_series(instruments, series, w):
+    """对尚未并入表的 Series 计算按票的上一窗口滚动均值。"""
+    tmp = pd.DataFrame({"instrument": np.asarray(instruments), "v": np.asarray(series, dtype=np.float64)})
+    return tmp.groupby("instrument", sort=False)["v"].transform(
+        lambda s: s.shift(1).rolling(w, min_periods=min(2, w)).mean()).to_numpy()
+
+
 def build_bar_features(bars: pd.DataFrame) -> pd.DataFrame:
     """把 30 分钟 bar 表转成特征表。bars 需按 instrument,date 排序, 含 SNAPSHOT_COLS。"""
     b = bars.sort_values(["instrument", "date"], kind="mergesort").reset_index(drop=True)
@@ -104,10 +111,10 @@ def build_bar_features(bars: pd.DataFrame) -> pd.DataFrame:
         f[f"ano{i}"] = b[f"ask_num_orders{i}"] / alln
     f["imb5"] = (bvol - avol) / allv
     f["oimb5"] = (bnum - anum) / alln
-    f["imb5d"] = f["imb5"] - _prev_mean(pd.concat([b["instrument"], f["imb5"]], axis=1), "imb5", 8).to_numpy()
-    f["oimb5d"] = f["oimb5"] - _prev_mean(pd.concat([b["instrument"], f["oimb5"]], axis=1), "oimb5", 8).to_numpy()
+    f["imb5d"] = f["imb5"] - _prev_mean_series(b["instrument"], f["imb5"], 8)
+    f["oimb5d"] = f["oimb5"] - _prev_mean_series(b["instrument"], f["oimb5"], 8)
     f["spread"] = (b["ask_price1"] - b["bid_price1"]) / c
-    f["sprddev"] = f["spread"] - _prev_mean(pd.concat([b["instrument"], f["spread"]], axis=1), "spread", 8).to_numpy()
+    f["sprddev"] = f["spread"] - _prev_mean_series(b["instrument"], f["spread"], 8)
     f["volr"] = b["volume"] / (_prev_mean(g, "volume", 8) + 1e-9)
     f["amtr"] = b["amount"] / (_prev_mean(g, "amount", 8) + 1e-9)
     f["volsr"] = b["volume"] / (g["volume"].shift(1) + 1e-9)
