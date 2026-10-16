@@ -60,7 +60,7 @@ if a.rebuild or not os.path.exists(fX):
     sec = section_frame(ds, a.data_start, a.data_end, insts)
     tq = dai.query(f"SELECT DISTINCT date FROM {_table(ds, 'bar30m')}",
                    filters={"date": [a.data_start, a.data_end]}).df()
-    times = np.sort(pd.to_datetime(tq["date"]).unique().values)
+    times = np.sort(np.asarray(pd.to_datetime(tq["date"]).unique()))
     tindex = pd.Series(np.arange(len(times)), index=pd.Index(times))
     print(f"insts {len(insts)} times {len(times)}", flush=True)
     X = np.lib.format.open_memmap(fX, mode="w+", dtype=np.float32,
