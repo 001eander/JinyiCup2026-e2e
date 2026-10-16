@@ -80,56 +80,67 @@ def _prev_mean_series(instruments, series, w):
 
 
 def build_bar_features(bars: pd.DataFrame) -> pd.DataFrame:
-    """把 30 分钟 bar 表转成特征表。bars 需按 instrument,date 排序, 含 SNAPSHOT_COLS。"""
-    b = bars.sort_values(["instrument", "date"], kind="mergesort").reset_index(drop=True)
+    """把 30 分钟 bar 表转成特征表。
+
+    逐列计算并立刻落成 float32, 避免同时驻留 dict/DataFrame 两份 float64 副本
+    (6.4M 行 × 58 列的量级下这一步是主要的内存开销)。
+    """
+    cols = [c for c in ["date", "instrument"] + SNAPSHOT_COLS if c in bars.columns]
+    b = bars[cols].sort_values(["instrument", "date"], kind="mergesort").reset_index(drop=True)
     g = b.groupby("instrument", sort=False)
-    f = {}
+    out = pd.DataFrame({"date": b["date"].to_numpy(), "instrument": b["instrument"].to_numpy()})
+
+    def add(name, values):
+        out[name] = np.asarray(values, dtype=np.float32)
+
     c = b["close"]
-    f["ret1"] = c / g["close"].shift(1) - 1
-    f["r2"] = c / g["close"].shift(2) - 1
-    f["r4"] = c / g["close"].shift(4) - 1
-    f["r8"] = c / g["close"].shift(8) - 1
-    f["rday"] = c / b["pre_close"] - 1
-    f["gap"] = b["open"] / b["pre_close"] - 1
-    f["hilo"] = (b["high"] - b["low"]) / c
-    f["clv"] = (b["close"] - b["low"]) / (b["high"] - b["low"] + 1e-9)
-    vw = b["amount"] / b["volume"].replace(0, np.nan)
-    f["vwapdev"] = c / vw - 1
-    f["vwappos"] = (c - vw) / (b["high"] - b["low"] + 1e-9)
     bvol = b[[f"bid_volume{i}" for i in LEVELS]].sum(axis=1)
     avol = b[[f"ask_volume{i}" for i in LEVELS]].sum(axis=1)
     bnum = b[[f"bid_num_orders{i}" for i in LEVELS]].sum(axis=1)
     anum = b[[f"ask_num_orders{i}" for i in LEVELS]].sum(axis=1)
     allv = bvol + avol + 1e-9
     alln = bnum + anum + 1e-9
+    add("ret1", c / g["close"].shift(1) - 1)
+    add("r2", c / g["close"].shift(2) - 1)
+    add("r4", c / g["close"].shift(4) - 1)
+    add("r8", c / g["close"].shift(8) - 1)
+    add("rday", c / b["pre_close"] - 1)
+    add("gap", b["open"] / b["pre_close"] - 1)
+    add("hilo", (b["high"] - b["low"]) / c)
+    add("clv", (b["close"] - b["low"]) / (b["high"] - b["low"] + 1e-9))
+    vw = b["amount"] / b["volume"].replace(0, np.nan)
+    add("vwapdev", c / vw - 1)
+    add("vwappos", (c - vw) / (b["high"] - b["low"] + 1e-9))
     for i in LEVELS:
-        f[f"bpx{i}"] = b[f"bid_price{i}"] / c - 1
-        f[f"apx{i}"] = b[f"ask_price{i}"] / c - 1
-        f[f"bvl{i}"] = b[f"bid_volume{i}"] / allv
-        f[f"avl{i}"] = b[f"ask_volume{i}"] / allv
-        f[f"bno{i}"] = b[f"bid_num_orders{i}"] / alln
-        f[f"ano{i}"] = b[f"ask_num_orders{i}"] / alln
-    f["imb5"] = (bvol - avol) / allv
-    f["oimb5"] = (bnum - anum) / alln
-    f["imb5d"] = f["imb5"] - _prev_mean_series(b["instrument"], f["imb5"], 8)
-    f["oimb5d"] = f["oimb5"] - _prev_mean_series(b["instrument"], f["oimb5"], 8)
-    f["spread"] = (b["ask_price1"] - b["bid_price1"]) / c
-    f["sprddev"] = f["spread"] - _prev_mean_series(b["instrument"], f["spread"], 8)
-    f["volr"] = b["volume"] / (_prev_mean(g, "volume", 8) + 1e-9)
-    f["amtr"] = b["amount"] / (_prev_mean(g, "amount", 8) + 1e-9)
-    f["volsr"] = b["volume"] / (g["volume"].shift(1) + 1e-9)
-    f["logvol"] = np.log1p(b["volume"])
-    f["logamt"] = np.log1p(b["amount"])
-    f["logtr"] = np.log1p(b["deal_number"])
-    f["avgtradesz"] = ((b["amount"] / b["deal_number"].replace(0, np.nan))
-                       / (_prev_mean(g, "amount", 8) / _prev_mean(g, "deal_number", 8) + 1e-9))
-    f["depth"] = allv / (_prev_mean(g, "volume", 8) + 1e-9)
-    f["cntdepth"] = alln / (_prev_mean(g, "volume", 8) + 1e-9)
-    f["volsd"] = _prev_std(g, "close", 8) / c
-    f["relhigh"] = c / (g["close"].transform(lambda s: s.shift(1).rolling(8, min_periods=2).max()) + 1e-9)
-    f["rvol"] = b["volume"] / (_prev_mean(g, "volume", 8) ** 2 + 1e-9)
-    out = pd.DataFrame({k: np.asarray(v, dtype=np.float32) for k, v in f.items()})[FEATS]
-    return pd.concat([b[["date", "instrument"]].reset_index(drop=True), out], axis=1)
+        add(f"bpx{i}", b[f"bid_price{i}"] / c - 1)
+        add(f"apx{i}", b[f"ask_price{i}"] / c - 1)
+        add(f"bvl{i}", b[f"bid_volume{i}"] / allv)
+        add(f"avl{i}", b[f"ask_volume{i}"] / allv)
+        add(f"bno{i}", b[f"bid_num_orders{i}"] / alln)
+        add(f"ano{i}", b[f"ask_num_orders{i}"] / alln)
+    imb5 = (bvol - avol) / allv
+    oimb5 = (bnum - anum) / alln
+    add("imb5", imb5)
+    add("oimb5", oimb5)
+    add("imb5d", imb5.to_numpy() - _prev_mean_series(b["instrument"], imb5, 8))
+    add("oimb5d", oimb5.to_numpy() - _prev_mean_series(b["instrument"], oimb5, 8))
+    spread = (b["ask_price1"] - b["bid_price1"]) / c
+    add("spread", spread)
+    add("sprddev", spread.to_numpy() - _prev_mean_series(b["instrument"], spread, 8))
+    add("volr", b["volume"] / (_prev_mean(g, "volume", 8) + 1e-9))
+    add("amtr", b["amount"] / (_prev_mean(g, "amount", 8) + 1e-9))
+    add("volsr", b["volume"] / (g["volume"].shift(1) + 1e-9))
+    add("logvol", np.log1p(b["volume"]))
+    add("logamt", np.log1p(b["amount"]))
+    add("logtr", np.log1p(b["deal_number"]))
+    add("avgtradesz", (b["amount"] / b["deal_number"].replace(0, np.nan))
+        / (_prev_mean(g, "amount", 8) / _prev_mean(g, "deal_number", 8) + 1e-9))
+    add("depth", allv / (_prev_mean(g, "volume", 8) + 1e-9))
+    add("cntdepth", alln / (_prev_mean(g, "volume", 8) + 1e-9))
+    add("volsd", _prev_std(g, "close", 8) / c)
+    add("relhigh", c / (g["close"].transform(lambda s: s.shift(1).rolling(8, min_periods=2).max()) + 1e-9))
+    add("rvol", b["volume"] / (_prev_mean(g, "volume", 8) ** 2 + 1e-9))
+    return out[["date", "instrument"] + FEATS]
 
 
 def cs_normalize_per_time(arr: np.ndarray) -> np.ndarray:
