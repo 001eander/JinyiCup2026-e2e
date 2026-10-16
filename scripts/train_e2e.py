@@ -52,26 +52,58 @@ print("config", vars(a), flush=True)
 os.makedirs(a.tensor_dir, exist_ok=True)
 fX = os.path.join(a.tensor_dir, "X.npy")
 if a.rebuild or not os.path.exists(fX):
+    import dai  # noqa: E402
+    from e2e_model import FEATS, build_bar_features, cs_normalize_per_time  # noqa: E402
     t0 = time.time()
     ds = dict(DEFAULTS)
     insts = sorted(section_frame(ds, a.data_start, a.data_end, None)["instrument"].unique().tolist())
     sec = section_frame(ds, a.data_start, a.data_end, insts)
-    buf = (pd.Timestamp(a.data_start) - pd.Timedelta(days=a.buffer_days)).strftime("%Y-%m-%d")
-    bars, src = load_bars(ds, buf, a.data_end, insts)
-    print(f"bars {len(bars)} source={src} instruments={len(insts)} {time.time()-t0:.0f}s", flush=True)
-    X, sec, sec_tidx = build_tensor(bars, sec, insts)
-    del bars
-    lb = dai_ok = None
-    import dai  # noqa: E402
+    tq = dai.query(f"SELECT DISTINCT date FROM {_table(ds, 'bar30m')}",
+                   filters={"date": [a.data_start, a.data_end]}).df()
+    times = np.sort(pd.to_datetime(tq["date"]).unique().values)
+    tindex = pd.Series(np.arange(len(times)), index=pd.Index(times))
+    print(f"insts {len(insts)} times {len(times)}", flush=True)
+    X = np.lib.format.open_memmap(fX, mode="w+", dtype=np.float32,
+                                  shape=(len(times), len(insts), len(FEATS)))
+    ii = pd.Series(np.arange(len(insts)), index=pd.Index(insts))
+    chunks = [(f"{y}-01-01 00:00:00", f"{y}-12-31 23:59:59") for y in range(2020, 2023)]
+    for csd, ced in chunks:
+        ced = min(pd.Timestamp(ced), pd.Timestamp(a.data_end)).strftime("%Y-%m-%d %H:%M:%S")
+        if pd.Timestamp(csd) > pd.Timestamp(a.data_end):
+            continue
+        buf = (pd.Timestamp(csd) - pd.Timedelta(days=a.buffer_days)).strftime("%Y-%m-%d")
+        bars, src = load_bars(ds, buf, ced, insts)
+        feat = build_bar_features(bars)
+        del bars
+        fcols = feat[FEATS].to_numpy(dtype=np.float32)
+        rows = feat["date"].map(tindex)
+        cols = feat["instrument"].map(ii)
+        del feat
+        ok = rows.notna().to_numpy() & cols.notna().to_numpy()
+        r = rows.to_numpy()[ok].astype(int)
+        c = cols.to_numpy()[ok].astype(int)
+        X[r, c, :] = fcols[ok]
+        del fcols
+        for lo in range(0, r.max() + 2, 512):
+            hi = min(lo + 512, len(times))
+            blk = X[lo:hi]
+            mu = np.nanmean(blk, axis=1, keepdims=True)
+            sd = np.nanstd(blk, axis=1, keepdims=True)
+            blk -= mu
+            blk /= (sd + 1e-6)
+            np.nan_to_num(blk, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+        X.flush()
+        print(f"chunk {csd[:4]} rows {len(r)} {time.time()-t0:.0f}s", flush=True)
+    del X
     lb = dai.query(f"SELECT date, instrument, vwap_return FROM {_table(ds, 'vwap')}",
                    filters={"date": [a.data_start, a.data_end]}).df()
     Y = make_targets(lb, sec, insts)
-    np.save(fX, X)
     np.save(os.path.join(a.tensor_dir, "Y.npy"), Y)
     pd.to_datetime(sec["date"]).to_numpy().astype("datetime64[ns]").tofile(os.path.join(a.tensor_dir, "sec_t.npy"))
     np.save(os.path.join(a.tensor_dir, "insts.npy"), np.array(insts))
-    np.save(os.path.join(a.tensor_dir, "sec_tidx.npy"), sec_tidx)
-    print(f"tensor {X.shape} {X.nbytes/1e6:.0f}MB {time.time()-t0:.0f}s", flush=True)
+    np.save(os.path.join(a.tensor_dir, "sec_tidx.npy"),
+            np.searchsorted(times, pd.to_datetime(sec["date"]).to_numpy(), side="right") - 1)
+    print(f"tensor {len(times)}x{len(insts)}x{len(FEATS)} {time.time()-t0:.0f}s", flush=True)
 
 X = np.load(fX, mmap_mode="r")
 Y = np.load(os.path.join(a.tensor_dir, "Y.npy"))
