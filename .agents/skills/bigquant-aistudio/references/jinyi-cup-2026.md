@@ -19,7 +19,8 @@
 ## 数据表
 
 - `cpt_jyc_2026_stock_bar1m / bar5m / bar15m / bar30m`:开发用全字段表,bar1m 共 42 列。含 `instrument` 与 `instrument_id`、`adjust_factor`、`pre_close`、OHLC、`deal_number`、`volume`、`amount`、5 档 `ask/bid_price`、`ask/bid_volume`、`ask/bid_num_orders`。价格是 float 元
-- `cpt_jyc_2026_e2e_bar1m / bar5m / bar15m / bar30m`:端到端赛道供下载的裁剪表,共 28 列。只有 `instrument_id`(没有 `instrument`),没有 `pre_close`,盘口只有 3 档;价格/金额是 int32/int64 分(元×100),缺失值为 `-1`。30 分钟 bar 时点与全字段表一致(`09:25, 10:00, ..., 15:00`)
+- `cpt_jyc_2026_e2e_bar1m / bar5m / bar15m / bar30m`:端到端赛道供下载的裁剪表,共 28 列。只有 `instrument_id`(没有 `instrument`),没有 `pre_close`,盘口只有 3 档;价格/金额是 int32/int64 分(元×100),缺失值为 `-1`。30 分钟 bar 时点与全字段表一致(`09:25, 10:00, ..., 15:00`)。`e2e_pipeline.load_bars` 先按全字段列查,列不存在时自动切到裁剪表:用随包提交的 `instrument_map.json` 把 `instrument_id` 映射回代码,价格转元、`-1` 转 NaN、3 档补成 5 档、用上一交易日收盘和 `adjust_factor` 推 `pre_close`。2022Q1 实测裁剪表 IC 0.1014 / IR 1.218,全字段表 0.1016 / 1.211
+- `instrument_map.json`:`instrument_id -> instrument` 的静态映射,从全字段开发表生成。ID 在 2020/2022/2024 间稳定;提交时这个文件必须和 `e2e_pipeline.py` 一起上传
 - `cpt_jyc_2026_instruments`:比赛股票池,字段 `date / instrument / name`,每个截面约 999 只;没有 `instrument_id`
 - `cpt_jyc_2026_exposure`:风格暴露
 - 查询方式:
