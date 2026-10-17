@@ -107,7 +107,7 @@ class _Query:
 
 
 class SectionFrameTest(unittest.TestCase):
-    def _run(self, datasources, instruments=None):
+    def _run(self, datasources, instruments=None, cfg=None):
         captured = {}
 
         def query(sql, **kwargs):
@@ -118,7 +118,7 @@ class SectionFrameTest(unittest.TestCase):
         with mock.patch.object(sm.dai, "query", query), \
                 mock.patch.object(sm.pd, "to_datetime", lambda v: v, create=True):
             sm.section_frame(datasources, "2022-01-03 00:00:00", "2022-01-05 23:59:59",
-                             instruments)
+                             instruments, sm.TRAIN_CONFIG if cfg is None else cfg)
         return captured
 
     def test_pool_falls_back_to_metadata_table(self):
@@ -135,6 +135,13 @@ class SectionFrameTest(unittest.TestCase):
     def test_instrument_filter_is_forwarded(self):
         captured = self._run({"instruments": "val_instruments"}, ["000001"])
         self.assertEqual(captured["filters"]["instrument"], ["000001"])
+
+    def test_pool_key_comes_from_config(self):
+        cfg = dict(sm.TRAIN_CONFIG)
+        cfg["datasources"] = dict(cfg["datasources"], instruments="pool")
+        captured = self._run({"pool": "val_pool"}, cfg=cfg)
+        self.assertIn("val_pool", captured["sql"])
+        self.assertNotIn("cpt_jyc_2026_instruments", captured["sql"])
 
 
 if __name__ == "__main__":

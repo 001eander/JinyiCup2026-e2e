@@ -45,7 +45,7 @@ LEVELS = (1, 2, 3, 4, 5)
 
 
 def feature_names():
-    """可计算的全部特征名, 顺序即历史 FEATS 顺序; config 只从中挑选和排序。"""
+    """可计算的全部特征名; 顺序固定, config 只从中挑选和排序。"""
     names = ["ret1", "r2", "r4", "r8", "rday", "gap", "hilo", "clv", "vwapdev", "vwappos"]
     for i in LEVELS:
         names += [f"bpx{i}", f"apx{i}", f"bvl{i}", f"avl{i}", f"bno{i}", f"ano{i}"]
@@ -193,9 +193,6 @@ def validate_checkpoint(payload, config, path=""):
 # 模块加载时只读一次; 之后所有入口都以这份或显式传入的 config 为准。
 TRAIN_CONFIG = load_config(CONFIG_PATH)
 
-# 只读便利别名; 计算路径一律用调用方传入的 config。
-FEATS = TRAIN_CONFIG["features"]
-
 
 # ==== 2. 数据源解析 ====
 
@@ -292,9 +289,13 @@ def resolve_table(datasources, key, required=False):
     return None
 
 
-def section_frame(datasources, start, end, instruments=None):
-    """比赛的截面时点表 (date, instrument), 按日期和股票排序去重。"""
-    table = resolve_table(datasources, "instruments") or POOL_TABLE
+def section_frame(datasources, start, end, instruments=None, cfg=None):
+    """比赛的截面时点表 (date, instrument), 按日期和股票排序去重。
+
+    池表的逻辑键来自 cfg 的 datasources, 平台没注入时才回退到 POOL_TABLE。
+    """
+    cfg = TRAIN_CONFIG if cfg is None else cfg
+    table = resolve_table(datasources, cfg["datasources"]["instruments"]) or POOL_TABLE
     filters = {"date": [start, end]}
     if instruments is not None:
         filters["instrument"] = list(instruments)
@@ -317,6 +318,9 @@ SNAPSHOT_COLS = [
     "bid_num_orders1", "bid_num_orders2", "bid_num_orders3", "bid_num_orders4", "bid_num_orders5",
 ]
 
+# 1 分钟全字段表才有的复权因子列; 只用于 pre_close 推导, 聚合后在内部保留, 返回前丢掉。
+PRE_CLOSE_FACTOR = "adjust_factor"
+
 
 def _section_offsets(section_times):
     """截面时刻相对当日零点的纳秒偏移; 时刻来自 config, 不读模块级常量。"""
@@ -330,38 +334,52 @@ def _day_ns(stamps):
             .to_numpy().astype("datetime64[ns]").astype("int64"))
 
 
-def _section_ends(stamps, section_times):
-    """把分钟时间戳映射到当天不小于它的最早截面时刻, 超过最后一个截面时刻的丢弃。"""
+def _map_minute_sections(stamps, section_times):
+    """分钟时间戳到当日截面的唯一映射, 返回 (day, offs, idx, keep)。
+
+    落在 (t-30min, t] 的 bar 归到截面 t, 即当天不小于 bar 时刻的最早截面; 超过
+    最后一个截面时刻的 keep=False。午休时段没有 bar, 09:30 的截面收的是集合竞价
+    窗口那根 bar。
+    """
     stamps = pd.DatetimeIndex(pd.to_datetime(stamps))
-    if len(stamps) == 0:
-        return np.array([], dtype="datetime64[ns]")
     offs = _section_offsets(section_times)
+    if len(stamps) == 0:
+        empty = np.array([], dtype="int64")
+        return empty, offs, empty, np.array([], dtype=bool)
     day = _day_ns(stamps)
     tod = stamps.to_numpy().astype("datetime64[ns]").astype("int64") - day
     idx = np.searchsorted(offs, tod, side="left")
-    ok = idx < len(offs)
-    ends = day[ok] + offs[idx[ok]]
+    return day, offs, idx, idx < len(offs)
+
+
+def _section_ends(stamps, section_times):
+    """把分钟时间戳映射到当天不小于它的最早截面时刻, 超过最后一个截面时刻的丢弃。"""
+    day, offs, idx, keep = _map_minute_sections(stamps, section_times)
+    if not keep.any():
+        return np.array([], dtype="datetime64[ns]")
+    ends = day[keep] + offs[idx[keep]]
     return np.unique(ends.astype("datetime64[ns]"))
 
 
-def _require_full_schema(frame, table):
-    missing = [c for c in ["instrument"] + SNAPSHOT_COLS if c not in frame.columns]
+def _require_full_schema(frame, table, extra=()):
+    missing = [c for c in ["instrument"] + SNAPSHOT_COLS + list(extra)
+               if c not in frame.columns]
     if missing:
         raise ValueError(
             f"表 {table} 不是全字段 bar 表, 缺少 {', '.join(missing)}; "
             f"只接受 date, instrument 加 {len(SNAPSHOT_COLS)} 个快照列的全字段结构")
 
 
-def _query_bar_rows(table, start, end, instruments):
-    cols = ",".join(["date", "instrument"] + SNAPSHOT_COLS)
+def _query_bar_rows(table, start, end, instruments, extra_cols=()):
+    wanted = ["date", "instrument"] + SNAPSHOT_COLS + list(extra_cols)
     filters = {"date": [start, end]}
     if instruments is not None and len(instruments):
         filters["instrument"] = list(instruments)
     try:
-        frame = dai.query(f"SELECT {cols} FROM {table}", filters=filters).df()
+        frame = dai.query(f"SELECT {','.join(wanted)} FROM {table}", filters=filters).df()
     except Exception as exc:  # noqa: BLE001
         raise ValueError(f"查询 bar 表 {table} 失败: {exc!r}") from exc
-    _require_full_schema(frame, table)
+    _require_full_schema(frame, table, extra_cols)
     if len(frame):
         frame = frame.copy()
         frame["date"] = pd.to_datetime(frame["date"])
@@ -370,18 +388,20 @@ def _query_bar_rows(table, start, end, instruments):
 
 
 def _fill_pre_close(bars):
-    """窗口内没有 pre_close 时用上一交易日收盘乘复权因子补齐, 再退回 open。"""
+    """窗口内没有 pre_close 时用上一交易日收盘乘复权因子补齐, 再退回 open。
+
+    调用方保证 bars 带着 PRE_CLOSE_FACTOR 进来 (1 分钟路径由 _query_bar_rows 校验)。
+    """
     b = bars.sort_values(["instrument", "date"], kind="mergesort").reset_index(drop=True)
     day = b["date"].dt.normalize()
     g = b.groupby("instrument", sort=False)
     first = b.groupby(["instrument", day], sort=False).head(1).index
     pre = pd.Series(np.nan, index=b.index, dtype="float64")
     pre.loc[first] = g["close"].shift(1).loc[first].to_numpy()
-    if "adjust_factor" in b.columns:
-        ratio = pd.Series(1.0, index=b.index, dtype="float64")
-        ratio.loc[first] = (b.loc[first, "adjust_factor"].to_numpy()
-                            / g["adjust_factor"].shift(1).loc[first].to_numpy())
-        pre = pre * ratio
+    ratio = pd.Series(1.0, index=b.index, dtype="float64")
+    ratio.loc[first] = (b.loc[first, PRE_CLOSE_FACTOR].to_numpy()
+                        / g[PRE_CLOSE_FACTOR].shift(1).loc[first].to_numpy())
+    pre = pre * ratio
     pre = pre.groupby([b["instrument"], day], sort=False).transform("ffill")
     b["pre_close"] = b["pre_close"].fillna(pre).fillna(b["open"])
     return b
@@ -392,15 +412,15 @@ def _empty_bars():
 
 
 def _aggregate_1m(raw, section_times):
-    """把 1 分钟 bar 按截面结束时刻聚合 (窗口 (t-30min, t])。"""
+    """把 1 分钟 bar 按截面结束时刻聚合 (窗口 (t-30min, t])。
+
+    PRE_CLOSE_FACTOR 随快照列一起用 last 聚合, 供 _fill_pre_close 使用;
+    load_bars 在返回前把它丢掉。
+    """
     if len(raw) == 0:
         return _empty_bars()
     b = raw.sort_values(["instrument", "date"], kind="mergesort").reset_index(drop=True)
-    offs = _section_offsets(section_times)
-    day = _day_ns(b["date"])
-    tod = b["date"].to_numpy().astype("datetime64[ns]").astype("int64") - day
-    idx = np.searchsorted(offs, tod, side="left")
-    keep = idx < len(offs)
+    day, offs, idx, keep = _map_minute_sections(b["date"], section_times)
     if not keep.any():
         return _empty_bars()
     b = b.loc[keep].copy()
@@ -416,17 +436,18 @@ def _aggregate_1m(raw, section_times):
         "amount": g["amount"].sum(),
         "deal_number": g["deal_number"].sum(),
     })
-    for c in SNAPSHOT_COLS:
+    for c in SNAPSHOT_COLS + [PRE_CLOSE_FACTOR]:
         if c not in out.columns:
             out[c] = g[c].last()
-    return out.reset_index()[["date", "instrument"] + SNAPSHOT_COLS]
+    return out.reset_index()[["date", "instrument"] + SNAPSHOT_COLS + [PRE_CLOSE_FACTOR]]
 
 
 def load_bars(datasources, start, end, instruments, cfg=None):
     """返回 (bars, source)。优先注入的 30 分钟表; 为空或未注入时由 1 分钟表聚合。
 
     只接受全字段结构: 查询失败或缺少 instrument / 任一快照列都立刻抛 ValueError,
-    并在消息里带上物理表名。没有 28 列适配, 也没有模块级 schema 缓存。
+    并在消息里带上物理表名。1 分钟路径额外要求 PRE_CLOSE_FACTOR 列, 只用于推导
+    pre_close, 不会出现在返回值里。没有 28 列适配, 也没有模块级 schema 缓存。
     config 省略时用模块加载的 TRAIN_CONFIG, 1 分钟聚合的截面时刻从它取。
     """
     cfg = TRAIN_CONFIG if cfg is None else cfg
@@ -444,7 +465,8 @@ def load_bars(datasources, start, end, instruments, cfg=None):
         chunk_end = min(cursor + pd.DateOffset(months=1) - pd.Timedelta(seconds=1), hi)
         raw = _query_bar_rows(t1,
                               (cursor - pd.Timedelta(days=10)).strftime("%Y-%m-%d %H:%M:%S"),
-                              chunk_end.strftime("%Y-%m-%d %H:%M:%S"), instruments)
+                              chunk_end.strftime("%Y-%m-%d %H:%M:%S"), instruments,
+                              extra_cols=(PRE_CLOSE_FACTOR,))
         if len(raw):
             piece = _aggregate_1m(raw, cfg["section_times"])
             if len(piece):
@@ -455,7 +477,8 @@ def load_bars(datasources, start, end, instruments, cfg=None):
     bars = pd.concat(pieces, ignore_index=True).drop_duplicates(["instrument", "date"])
     bars = _fill_pre_close(bars)
     bars = bars[(bars["date"] >= lo) & (bars["date"] <= hi)]
-    return bars.reset_index(drop=True), "1m"
+    # 复权因子只在内部用于 pre_close 推导; 对外仍只有 date/instrument + 快照列。
+    return bars.reset_index(drop=True)[["date", "instrument"] + SNAPSHOT_COLS], "1m"
 
 
 # ==== 4. 特征 ====
@@ -571,12 +594,13 @@ def _bar_source(datasources, start, end, cfg, log):
             frame = dai.query(f"SELECT DISTINCT date FROM {t30}",
                               filters={"date": [start, end]}).df()
         except Exception as exc:  # noqa: BLE001
-            log(f"[warn] 30 分钟表 {t30} 不可用({exc!r}), 改用 1 分钟聚合")
-        else:
-            stamps = pd.DatetimeIndex(pd.to_datetime(frame["date"])) if len(frame) else []
-            if len(stamps):
-                return "30m", np.sort(stamps.unique().to_numpy().astype("datetime64[ns]"))
-            log(f"[warn] 30 分钟表 {t30} 在区间内为空, 改用 1 分钟聚合")
+            # 注入的表查不动就是配置/权限问题; 静默换 1 分钟会掩盖它, 和 load_bars 一致直接报错。
+            raise ValueError(f"查询 30 分钟表 {t30} 失败: {exc!r}") from exc
+        stamps = pd.DatetimeIndex(pd.to_datetime(frame["date"])) if len(frame) else []
+        if len(stamps):
+            return "30m", np.sort(stamps.unique().to_numpy().astype("datetime64[ns]"))
+        # 只有表存在但区间内为空时才回退, 这是一条显式的降级路径。
+        log(f"[warn] 30 分钟表 {t30} 在区间内为空, 改用 1 分钟聚合")
     t1 = resolve_table(datasources, keys["bar1m"], required=True)
     try:
         frame = dai.query(f"SELECT DISTINCT date FROM {t1}",
@@ -609,6 +633,7 @@ def build_tensor(datasources, sections, instruments, cfg, log=print):
     X = np.full((len(times), len(insts), len(feats)), np.nan, dtype=np.float32)
     tpos = pd.Series(np.arange(len(times)), index=pd.Index(times))
     ipos = pd.Series(np.arange(len(insts)), index=pd.Index(insts))
+    used_sources = []
     for year in range(query_start.year, query_end.year + 1):
         core_start = max(query_start, pd.Timestamp(year=year, month=1, day=1))
         core_end = min(query_end, pd.Timestamp(year=year, month=12, day=31,
@@ -616,9 +641,11 @@ def build_tensor(datasources, sections, instruments, cfg, log=print):
         if core_end < core_start:
             continue
         load_start = core_start - pd.Timedelta(days=buffer_days)
-        bars, _ = load_bars(datasources,
-                            load_start.strftime("%Y-%m-%d %H:%M:%S"),
-                            core_end.strftime("%Y-%m-%d %H:%M:%S"), insts, cfg)
+        bars, source = load_bars(datasources,
+                                 load_start.strftime("%Y-%m-%d %H:%M:%S"),
+                                 core_end.strftime("%Y-%m-%d %H:%M:%S"), insts, cfg)
+        if source not in used_sources:
+            used_sources.append(source)
         feat = build_features(bars, feats)
         del bars
         inside = (feat["date"] >= core_start) & (feat["date"] <= core_end)
@@ -637,6 +664,7 @@ def build_tensor(datasources, sections, instruments, cfg, log=print):
         if hi > lo:
             _normalize_block(X[lo:hi])
         log(f"{year} bars {len(r)} tensor 行 {lo}:{hi}")
+    log(f"load_bars 实际源 {','.join(used_sources) or '<无>'}")
     sec_tidx = np.searchsorted(times, sec_dates.to_numpy().astype("datetime64[ns]"),
                                side="right") - 1
     return X, times, sec_tidx
@@ -718,6 +746,8 @@ def _encode_models(models):
 
 def save_checkpoint(models, path, config, metrics):
     """训练产物: 全部权重 + 训练时那份 config 快照 + 快照的 sha256。"""
+    # features/seq_len/section_times 在顶层再存一份, 是为 validate_checkpoint 的显式
+    # 对比留的冗余; config 里已经有一份完整快照, 两处必须一致, 不要删顶层副本。
     payload = {
         "features": list(config["features"]),
         "seq_len": int(config["seq_len"]),
@@ -799,9 +829,8 @@ def section_rank_ic(pred, target, sections, min_names=50):
     """逐 section 的 rank IC 均值与 IC_IR。
 
     每个 section 取 pred 与 target 都有限的股票, 少于 `min_names` 只时跳过;
-    IC 是两份掩码向量的 rank 的 Pearson 相关 (等价于 Spearman)。方差为 0 的
-    section 没有相关系数, 同样跳过。IC_IR = 均值 / (总体标准差 + 1e-12),
-    没有任何有效 section 时返回 (nan, nan)。
+    IC 是对掩码后的两份排名求相关。方差为 0 的 section 没有定义, 同样跳过。
+    IC_IR = 均值 / (总体标准差 + 1e-12), 没有任何有效 section 时返回 (nan, nan)。
 
     `sections` 只作为日志标签, 与 pred 的行一一对应, 不参与计算。
     """
@@ -978,8 +1007,9 @@ def train_and_save(datasources, config_path=None, checkpoint_path=None, log=prin
     sd, ed = cfg["train_start"], cfg["train_end"]
     val_start, val_end = cfg["val_start"], cfg["val_end"]
     data_end = max(pd.Timestamp(ed), pd.Timestamp(val_end)).strftime("%Y-%m-%d %H:%M:%S")
-    insts = sorted(section_frame(datasources, sd, data_end)["instrument"].unique().tolist())
-    sec = (section_frame(datasources, sd, data_end, insts)
+    insts = sorted(section_frame(datasources, sd, data_end, cfg=cfg)["instrument"]
+                   .unique().tolist())
+    sec = (section_frame(datasources, sd, data_end, insts, cfg)
            .drop_duplicates("date").reset_index(drop=True))
     X, _times, sec_tidx = build_tensor(datasources, sec, insts, cfg, log=log)
     vwap_table = resolve_table(datasources, cfg["datasources"]["vwap"], required=True)
@@ -1022,24 +1052,23 @@ def predict_factor(datasources, start_date, end_date, checkpoint_path=MODEL_PATH
     与训练相同: 每个模型在每个 section 内做百分位 rank, 再对 rank 取平均。
     """
     cfg = TRAIN_CONFIG if config is None else config
-    models, payload = load_checkpoint(checkpoint_path, cfg)
-    pool = section_frame(datasources, start_date, end_date)
+    models, _ = load_checkpoint(checkpoint_path, cfg)
+    pool = section_frame(datasources, start_date, end_date, cfg=cfg)
     insts = sorted(pool["instrument"].unique().tolist())
-    pool = section_frame(datasources, start_date, end_date, insts)
+    pool = section_frame(datasources, start_date, end_date, insts, cfg)
     sec = pool.drop_duplicates("date").reset_index(drop=True)
     X, _times, sec_tidx = build_tensor(datasources, sec, insts, cfg, log=log)
-    L = int(payload["seq_len"])
+    L = int(cfg["seq_len"])
     dates = pd.to_datetime(sec["date"])
     uniq = pd.Index(dates.unique())
-    sec_bar = sec_tidx
-    valid = np.isfinite(sec_bar) & (sec_bar >= L - 1)
+    valid = np.isfinite(sec_tidx) & (sec_tidx >= L - 1)
     log(f"推理 sections={len(uniq)} valid={int(valid.sum())}")
     scores = np.full((len(uniq), len(insts)), np.nan, dtype=np.float64)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     for m in models:
         m.to(dev).eval()
     for k in np.where(valid)[0]:
-        t = int(sec_bar[k])
+        t = int(sec_tidx[k])
         x = np.ascontiguousarray(X[t - L + 1:t + 1].transpose(1, 0, 2))
         xt = torch.from_numpy(x).to(dev)
         with torch.no_grad():
