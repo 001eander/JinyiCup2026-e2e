@@ -9,18 +9,16 @@
 目标   截面 rank 后的 IC 损失 + 截面 z-score 的 MSE。
 输出   每个截面的分数, 截面内可比。
 
-数据来源
---------
-优先使用 datasources 里的 30 分钟表; 若只注入了 1 分钟表, 则由 1 分钟 bar 聚合出
-30 分钟截面 (按 section 结束时刻切窗), 保证与训练时的特征口径一致。
+特征定义与 bar 数据路径在 submission_main; 这里只保留模型结构和权重读写。
 """
 
 import json
 
 import numpy as np
-import pandas as pd
 import torch
 from torch import nn
+
+from submission_main import FEATS, SECTION_TIMES, SNAPSHOT_COLS
 
 SEQ_LEN = 8  # 每只票回看的 30 分钟 bar 数
 D_MODEL = 64
@@ -36,119 +34,6 @@ LR = 1e-3
 SEEDS = (0, 1, 2)
 TRAIN_START = "2020-01-01 00:00:00"
 TRAIN_END = "2024-12-31 23:59:59"
-SECTION_TIMES = ("09:30", "10:00", "10:30", "11:00", "11:30", "13:30", "14:00", "14:30")
-
-SNAPSHOT_COLS = [
-    "pre_close", "open", "high", "low", "close", "deal_number", "volume", "amount",
-    "ask_price1", "ask_price2", "ask_price3", "ask_price4", "ask_price5",
-    "bid_price1", "bid_price2", "bid_price3", "bid_price4", "bid_price5",
-    "ask_volume1", "ask_volume2", "ask_volume3", "ask_volume4", "ask_volume5",
-    "bid_volume1", "bid_volume2", "bid_volume3", "bid_volume4", "bid_volume5",
-    "ask_num_orders1", "ask_num_orders2", "ask_num_orders3", "ask_num_orders4", "ask_num_orders5",
-    "bid_num_orders1", "bid_num_orders2", "bid_num_orders3", "bid_num_orders4", "bid_num_orders5",
-]
-
-LEVELS = (1, 2, 3, 4, 5)
-
-
-def feature_names():
-    names = ["ret1", "r2", "r4", "r8", "rday", "gap", "hilo", "clv", "vwapdev", "vwappos"]
-    for i in LEVELS:
-        names += [f"bpx{i}", f"apx{i}", f"bvl{i}", f"avl{i}", f"bno{i}", f"ano{i}"]
-    names += ["imb5", "oimb5", "imb5d", "oimb5d", "spread", "sprddev", "volr", "amtr",
-              "volsr", "logvol", "logamt", "logtr", "avgtradesz", "depth", "cntdepth",
-              "volsd", "relhigh", "rvol"]
-    return names
-
-
-FEATS = feature_names()
-
-
-def _prev_mean(g, col, w):
-    return g[col].transform(lambda s: s.shift(1).rolling(w, min_periods=min(2, w)).mean())
-
-
-def _prev_std(g, col, w):
-    return g[col].transform(lambda s: s.shift(1).rolling(w, min_periods=min(3, w)).std())
-
-
-def _prev_mean_series(instruments, series, w):
-    """对尚未并入表的 Series 计算按票的上一窗口滚动均值。"""
-    tmp = pd.DataFrame({"instrument": np.asarray(instruments), "v": np.asarray(series, dtype=np.float64)})
-    return tmp.groupby("instrument", sort=False)["v"].transform(
-        lambda s: s.shift(1).rolling(w, min_periods=min(2, w)).mean()).to_numpy()
-
-
-def build_bar_features(bars: pd.DataFrame) -> pd.DataFrame:
-    """把 30 分钟 bar 表转成特征表。
-
-    逐列计算并立刻落成 float32, 避免同时驻留 dict/DataFrame 两份 float64 副本
-    (6.4M 行 × 58 列的量级下这一步是主要的内存开销)。
-    """
-    cols = [c for c in ["date", "instrument"] + SNAPSHOT_COLS if c in bars.columns]
-    b = bars[cols].sort_values(["instrument", "date"], kind="mergesort").reset_index(drop=True)
-    g = b.groupby("instrument", sort=False)
-    out = pd.DataFrame({"date": b["date"].to_numpy(), "instrument": b["instrument"].to_numpy()})
-
-    def add(name, values):
-        out[name] = np.asarray(values, dtype=np.float32)
-
-    c = b["close"]
-    bvol = b[[f"bid_volume{i}" for i in LEVELS]].sum(axis=1)
-    avol = b[[f"ask_volume{i}" for i in LEVELS]].sum(axis=1)
-    bnum = b[[f"bid_num_orders{i}" for i in LEVELS]].sum(axis=1)
-    anum = b[[f"ask_num_orders{i}" for i in LEVELS]].sum(axis=1)
-    allv = bvol + avol + 1e-9
-    alln = bnum + anum + 1e-9
-    add("ret1", c / g["close"].shift(1) - 1)
-    add("r2", c / g["close"].shift(2) - 1)
-    add("r4", c / g["close"].shift(4) - 1)
-    add("r8", c / g["close"].shift(8) - 1)
-    add("rday", c / b["pre_close"] - 1)
-    add("gap", b["open"] / b["pre_close"] - 1)
-    add("hilo", (b["high"] - b["low"]) / c)
-    add("clv", (b["close"] - b["low"]) / (b["high"] - b["low"] + 1e-9))
-    vw = b["amount"] / b["volume"].replace(0, np.nan)
-    add("vwapdev", c / vw - 1)
-    add("vwappos", (c - vw) / (b["high"] - b["low"] + 1e-9))
-    for i in LEVELS:
-        add(f"bpx{i}", b[f"bid_price{i}"] / c - 1)
-        add(f"apx{i}", b[f"ask_price{i}"] / c - 1)
-        add(f"bvl{i}", b[f"bid_volume{i}"] / allv)
-        add(f"avl{i}", b[f"ask_volume{i}"] / allv)
-        add(f"bno{i}", b[f"bid_num_orders{i}"] / alln)
-        add(f"ano{i}", b[f"ask_num_orders{i}"] / alln)
-    imb5 = (bvol - avol) / allv
-    oimb5 = (bnum - anum) / alln
-    add("imb5", imb5)
-    add("oimb5", oimb5)
-    add("imb5d", imb5.to_numpy() - _prev_mean_series(b["instrument"], imb5, 8))
-    add("oimb5d", oimb5.to_numpy() - _prev_mean_series(b["instrument"], oimb5, 8))
-    spread = (b["ask_price1"] - b["bid_price1"]) / c
-    add("spread", spread)
-    add("sprddev", spread.to_numpy() - _prev_mean_series(b["instrument"], spread, 8))
-    add("volr", b["volume"] / (_prev_mean(g, "volume", 8) + 1e-9))
-    add("amtr", b["amount"] / (_prev_mean(g, "amount", 8) + 1e-9))
-    add("volsr", b["volume"] / (g["volume"].shift(1) + 1e-9))
-    add("logvol", np.log1p(b["volume"]))
-    add("logamt", np.log1p(b["amount"]))
-    add("logtr", np.log1p(b["deal_number"]))
-    add("avgtradesz", (b["amount"] / b["deal_number"].replace(0, np.nan))
-        / (_prev_mean(g, "amount", 8) / _prev_mean(g, "deal_number", 8) + 1e-9))
-    add("depth", allv / (_prev_mean(g, "volume", 8) + 1e-9))
-    add("cntdepth", alln / (_prev_mean(g, "volume", 8) + 1e-9))
-    add("volsd", _prev_std(g, "close", 8) / c)
-    add("relhigh", c / (g["close"].transform(lambda s: s.shift(1).rolling(8, min_periods=2).max()) + 1e-9))
-    add("rvol", b["volume"] / (_prev_mean(g, "volume", 8) ** 2 + 1e-9))
-    return out[["date", "instrument"] + FEATS]
-
-
-def cs_normalize_per_time(arr: np.ndarray) -> np.ndarray:
-    """arr: [T, N, F] -> 每个时点按股票做横截面标准化。"""
-    mu = np.nanmean(arr, axis=1, keepdims=True)
-    sd = np.nanstd(arr, axis=1, keepdims=True)
-    out = (arr - mu) / (sd + 1e-6)
-    return np.nan_to_num(out, nan=0.0, posinf=0.0, neginf=0.0)
 
 
 class SeqModel(nn.Module):
