@@ -267,35 +267,40 @@ def predict_factor(datasources, start_date, end_date, model_path, hp=None, log=p
     X, sec, sec_tidx = build_tensor(bars, sec, insts)
     models, payload = load_weights(model_path)
     L = payload.get("seq_len", cfg["seq_len"])
-    valid = np.isfinite(sec_tidx) & (sec_tidx >= L - 1)
-    log(f"推理 source={src} sections={len(sec)} valid={int(valid.sum())}")
-    scores = np.full((len(sec), len(insts)), np.nan, dtype=np.float64)
+    sec = sec.reset_index(drop=True)
+    dates = pd.to_datetime(sec["date"])
+    uniq = pd.Index(dates.unique())
+    # 每个截面取一行代表, 得到该截面对应的 bar 时点
+    first_row = pd.Series(np.arange(len(sec)), index=dates).groupby(level=0).first()
+    sec_bar = sec_tidx[first_row.reindex(uniq).to_numpy().astype(int)]
+    valid = np.isfinite(sec_bar) & (sec_bar >= L - 1)
+    log(f"推理 source={src} sections={len(uniq)} valid={int(valid.sum())}")
+    scores = np.full((len(uniq), len(insts)), np.nan, dtype=np.float64)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     for m in models:
         m.to(dev)
-    for i in np.where(valid)[0]:
-        t = int(sec_tidx[i])
+    for k in np.where(valid)[0]:
+        t = int(sec_bar[k])
         x = np.ascontiguousarray(X[t - L + 1:t + 1].transpose(1, 0, 2))
         xt = torch.from_numpy(x).to(dev)
         with torch.no_grad():
             acc = np.zeros(len(insts), dtype=np.float64)
             for m in models:
                 acc += m(xt).cpu().numpy()
-        scores[i] = pd.Series(acc / len(models)).rank(pct=True).to_numpy()
-    rows = []
-    sec = sec.reset_index(drop=True)
-    dates = sec["date"].to_numpy()
-    di = pd.Series(np.arange(len(pd.Index(dates).unique())), index=pd.Index(dates).unique())
+        scores[k] = pd.Series(acc / len(models)).rank(pct=True).to_numpy()
+
+    dmap = pd.Series(np.arange(len(uniq)), index=uniq)
     ii = pd.Series(np.arange(len(insts)), index=insts)
-    d_row = di.reindex(dates).to_numpy()
+    d_row = dmap.reindex(dates).to_numpy()
     i_row = ii.reindex(sec["instrument"]).to_numpy()
     keep = np.isfinite(d_row) & np.isfinite(i_row)
-    keep &= valid[np.nan_to_num(d_row, nan=0).astype(int)]
     d_ok = d_row[keep].astype(int)
     i_ok = i_row[keep].astype(int)
-    out = pd.DataFrame({"date": dates[keep],
-                        "instrument": sec["instrument"].to_numpy()[keep],
-                        "factor": scores[d_ok, i_ok]})
-    out = out.dropna(subset=["factor"]).drop_duplicates(["date", "instrument"])
+    vals = scores[d_ok, i_ok]
+    good = np.isfinite(vals)
+    out = pd.DataFrame({"date": dates.to_numpy()[keep][good],
+                        "instrument": sec["instrument"].to_numpy()[keep][good],
+                        "factor": vals[good]})
+    out = out.drop_duplicates(["date", "instrument"])
     log(f"因子输出 rows={len(out)} sections={out['date'].nunique()}")
     return out.sort_values(["date", "instrument"]).reset_index(drop=True)
