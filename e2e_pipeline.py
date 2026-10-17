@@ -1,7 +1,8 @@
-"""过渡入口: 训练与推理打分。
+"""过渡入口: 训练驱动与推理打分。
 
-数据路径 (数据源解析 / bar 加载 / 特征张量 / 目标) 已迁到 submission_main, 这里只
-保留训练循环和推理打分; ticket 8 会把这些搬进 submission_main 并删除本模块。
+模型、checkpoint 读写、指标和训练循环都在 submission_main; 这里只做配置组装、
+数据准备和 checkpoint 落盘, 不再包含任何训练循环或损失代码。ticket 7 会用
+config.json 取代 HP, ticket 8 会删除本模块并把 predict_factor 搬进 submission_main。
 
 提交约束
 --------
@@ -18,10 +19,9 @@ import numpy as np
 import pandas as pd
 import torch
 
-from e2e_model import SeqModel, load_weights, save_weights
 from submission_main import (
-    FEATS, SECTION_TIMES, build_tensor, cross_section_ranks, cross_section_zscores,
-    make_targets, peak_rss_gib, resolve_table, section_frame, section_rank_ic, turnover,
+    FEATS, SECTION_TIMES, build_tensor, fit_ensemble, load_weights, make_targets,
+    peak_rss_gib, rank_average, resolve_table, save_weights, section_frame,
 )
 
 HP = dict(seq_len=8, d_model=64, nhead=4, nlayers=2, dropout=0.2, w_mse=1.0,
@@ -34,12 +34,13 @@ MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "transform
 
 def train_and_save(datasources, model_path=None, hp=None, val_start="2022-01-01",
                    val_end="2022-03-01", log=print):
-    """在训练区间上从零训练并保存 JSON 权重。"""
+    """读配置、准备数据、调 fit_ensemble、写权重。训练循环只有 fit_ensemble 一份。"""
     cfg = dict(HP)
     cfg.update(hp or {})
     model_path = model_path or MODEL_PATH
     sd, ed = cfg["train_start"], cfg["train_end"]
-    data_end = cfg.get("data_end") or max(pd.Timestamp(ed), pd.Timestamp(val_end)).strftime("%Y-%m-%d %H:%M:%S")
+    data_end = cfg.get("data_end") or max(pd.Timestamp(ed), pd.Timestamp(val_end)).strftime(
+        "%Y-%m-%d %H:%M:%S")
     insts = sorted(section_frame(datasources, sd, data_end)["instrument"].unique().tolist())
     sec = (section_frame(datasources, sd, data_end, insts)
            .drop_duplicates("date").reset_index(drop=True))
@@ -48,77 +49,29 @@ def train_and_save(datasources, model_path=None, hp=None, val_start="2022-01-01"
     lb = dai.query(f"SELECT date, instrument, vwap_return FROM {vwap_table}",
                    filters={"date": [sd, data_end], "instrument": insts}).df()
     Y = make_targets(lb, sec, insts)
-    Yr = cross_section_ranks(Y)
-    Yz = cross_section_zscores(Y)
     valid = np.isfinite(sec_tidx) & (sec_tidx >= cfg["seq_len"] - 1)
     tr = np.where(valid & (sec["date"] < val_start))[0]
     va = np.where(valid & (sec["date"] >= val_start) & (sec["date"] <= val_end))[0]
     log(f"train sections {len(tr)} valid sections {len(va)}")
     tr_sub = tr[np.linspace(0, len(tr) - 1, 40).astype(int)] if len(tr) > 40 else tr
 
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    seq_len = int(cfg["seq_len"])
 
-    def get(i):
+    def accessor(i):
+        """第 i 个 section 的 [L, 股票, 特征] 窗口; fit_ensemble 不关心数据来源。"""
         t = int(sec_tidx[i])
-        x = np.ascontiguousarray(X[t - cfg["seq_len"] + 1:t + 1].transpose(1, 0, 2))
-        return (torch.from_numpy(x).to(dev), torch.nan_to_num(torch.from_numpy(Yr[i]).to(dev)),
-                torch.nan_to_num(torch.from_numpy(Yz[i]).to(dev)), torch.isfinite(torch.from_numpy(Yr[i]).to(dev)))
+        return np.ascontiguousarray(X[t - seq_len + 1:t + 1])
 
-    def evaluate(model, secs):
-        model.eval()
-        preds = []
-        with torch.no_grad():
-            for i in secs:
-                x, _, _, _ = get(i)
-                preds.append(model(x).cpu().numpy())
-        P = np.stack(preds)
-        secs = np.asarray(secs)
-        ic, ir = section_rank_ic(P, Y[secs], sec["date"].to_numpy()[secs])
-        return ic, ir, turnover(P)
+    targets = {"y": Y, "sections": sec["date"].to_numpy(),
+               "train": tr, "val": va, "train_sub": tr_sub}
+    models, metrics = fit_ensemble(accessor, targets, cfg, log=log)
 
-    models = []
-    for seed in cfg["seeds"]:
-        torch.manual_seed(seed)
-        np.random.seed(seed)
-        model = SeqModel(seq_len=cfg["seq_len"], d_model=cfg["d_model"], nhead=cfg["nhead"],
-                         nlayers=cfg["nlayers"], dropout=cfg["dropout"]).to(dev)
-        opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=1e-4)
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, cfg["epochs"] * cfg["steps"])
-        starts = np.arange(len(tr) - cfg["ksec"])
-        best = (-9, None, float("nan"))
-        for ep in range(cfg["epochs"]):
-            model.train()
-            rng = np.random.default_rng(seed * 100 + ep)
-            pick = rng.choice(starts, size=min(cfg["steps"], len(starts)), replace=False)
-            for st in pick:
-                chunk = tr[st:st + cfg["ksec"]]
-                xs, rs, zs, ms = zip(*[get(i) for i in chunk])
-                xs = torch.stack(xs); rs = torch.stack(rs); zs = torch.stack(zs); ms = torch.stack(ms)
-                pred = model(xs)
-                pc = pred - (pred * ms).sum(1, keepdim=True) / ms.sum(1, keepdim=True).clamp(min=1)
-                yc = rs - (rs * ms).sum(1, keepdim=True) / ms.sum(1, keepdim=True).clamp(min=1)
-                num = (pc * yc * ms).sum(1)
-                den = (pc.pow(2) * ms).sum(1).sqrt() * (yc.pow(2) * ms).sum(1).sqrt() + 1e-6
-                loss = (1 - num / den).mean() + cfg["w_mse"] * ((pred - zs) ** 2 * ms).sum() / ms.sum().clamp(min=1)
-                if cfg["w_to"] > 0 and cfg["ksec"] > 1:
-                    scale = pred.std(1, keepdim=True).clamp(min=1e-6)
-                    loss = loss + cfg["w_to"] * ((pred[1:] - pred[:-1]).abs() * ms[1:] / scale[1:]).sum() / ms[1:].sum().clamp(min=1)
-                opt.zero_grad(); loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                opt.step(); sched.step()
-            ic, ir, to = evaluate(model, va)
-            tric, _, _ = evaluate(model, tr_sub)
-            log(f"seed {seed} epoch {ep + 1} trainIC {tric:.4f} valIC {ic:.4f} "
-                f"valIR {ir:.3f} turnover {to:.4f}")
-            if ir > best[0]:
-                best = (ir, {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}, to)
-        model.load_state_dict(best[1])
-        models.append(model)
     # source 由 build_tensor 只记日志; 写进 checkpoint 是 ticket 7 的事。
-    save_weights(models, model_path, extra={"hp": {k: (list(v) if isinstance(v, tuple) else v)
-                                                   for k, v in cfg.items()},
-                                            "val_ic_ir": best[0],
-                                            "val_turnover": best[2]})
+    save_weights(models, model_path, extra={
+        "hp": {k: (list(v) if isinstance(v, tuple) else v) for k, v in cfg.items()},
+        "metrics": metrics,
+        "val_ic_ir": metrics["val_ir"],
+        "val_turnover": metrics["turnover"]})
     rss = peak_rss_gib()
     log(f"模型已保存 {model_path}" + (f", 峰值 RSS {rss:.2f} GiB" if rss == rss
                                        else ", 峰值 RSS 不可用 (非 Linux)"))
@@ -126,7 +79,11 @@ def train_and_save(datasources, model_path=None, hp=None, val_start="2022-01-01"
 
 
 def predict_factor(datasources, start_date, end_date, model_path, hp=None, log=print):
-    """推理: 返回 ['date','instrument','factor'], 已与比赛股票池对齐。"""
+    """推理: 返回 ['date','instrument','factor'], 已与比赛股票池对齐。
+
+    与 fit_ensemble 同一个集成口径: 每个模型在每个 section 内做百分位 rank,
+    再对 rank 取平均。
+    """
     cfg = dict(HP)
     cfg.update(hp or {})
     pool = section_frame(datasources, start_date, end_date)
@@ -144,16 +101,14 @@ def predict_factor(datasources, start_date, end_date, model_path, hp=None, log=p
     scores = np.full((len(uniq), len(insts)), np.nan, dtype=np.float64)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     for m in models:
-        m.to(dev)
+        m.to(dev).eval()
     for k in np.where(valid)[0]:
         t = int(sec_bar[k])
         x = np.ascontiguousarray(X[t - L + 1:t + 1].transpose(1, 0, 2))
         xt = torch.from_numpy(x).to(dev)
         with torch.no_grad():
-            acc = np.zeros(len(insts), dtype=np.float64)
-            for m in models:
-                acc += m(xt).cpu().numpy()
-        scores[k] = pd.Series(acc / len(models)).rank(pct=True).to_numpy()
+            preds = [m(xt).cpu().numpy().reshape(1, -1) for m in models]
+        scores[k] = rank_average(preds)[0]
 
     # 输出按股票池逐行展开; 张量里的截面只保留每个日期一行
     pool_dates = pd.to_datetime(pool["date"])

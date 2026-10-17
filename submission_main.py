@@ -7,6 +7,7 @@
 - 包内 `datasources` 是唯一的行情数据来源, 不回退到任何写死的行情表 (ADR-0002)。
 """
 
+import json
 import re
 import sys
 import warnings
@@ -14,6 +15,8 @@ import warnings
 import dai
 import numpy as np
 import pandas as pd
+import torch
+from torch import nn
 
 # ==== 2. 数据源解析 ====
 
@@ -502,6 +505,74 @@ def peak_rss_gib():
     return float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) / (1024.0 ** 2)
 
 
+# ==== 5. 模型 ====
+
+# ticket 7 会把下面这些默认值搬进 config.json; 在此之前先保持原样。
+SEQ_LEN = 8
+
+
+class SeqModel(nn.Module):
+    def __init__(self, n_feat=len(FEATS), seq_len=SEQ_LEN, d_model=64,
+                 nhead=4, nlayers=2, dropout=0.2):
+        super().__init__()
+        self.cfg = dict(n_feat=n_feat, seq_len=seq_len, d_model=d_model,
+                        nhead=nhead, nlayers=nlayers, dropout=dropout)
+        self.proj = nn.Linear(n_feat, d_model)
+        self.pos = nn.Parameter(torch.zeros(1, seq_len, d_model))
+        layer = nn.TransformerEncoderLayer(d_model, nhead, d_model * 2, dropout,
+                                           batch_first=True, activation="gelu")
+        self.enc = nn.TransformerEncoder(layer, nlayers)
+        self.head = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, 1))
+
+    def forward(self, x):
+        shp = x.shape
+        if x.dim() == 4:
+            x = x.reshape(-1, shp[-2], shp[-1])
+        h = self.enc(self.proj(x) + self.pos).mean(dim=1)
+        out = self.head(h).squeeze(-1)
+        if len(shp) == 4:
+            out = out.view(shp[0], shp[1])
+        return out
+
+
+# ==== 6. checkpoint 读写 ====
+
+# ticket 7 会在这里加 config 快照和 config_hash 校验; 本 ticket 保持现有 payload。
+
+
+def save_weights(models, path, extra=None):
+    """把集成里每个模型的 state_dict 存成 JSON 文本。"""
+    payload = {"models": [], "feats": FEATS, "seq_len": SEQ_LEN,
+               "section_times": list(SECTION_TIMES), "extra": extra or {}}
+    for m in models:
+        sd = {}
+        for k, v in m.state_dict().items():
+            t = v.detach().cpu()
+            sd[k] = {"dtype": str(t.dtype).replace("torch.", ""),
+                     "shape": list(t.shape),
+                     "data": np.round(t.reshape(-1).numpy(), 6).tolist()}
+        payload["models"].append({"cfg": m.cfg, "state_dict": sd})
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False)
+    return path
+
+
+def load_weights(path, map_location="cpu"):
+    with open(path, "r", encoding="utf-8") as fh:
+        payload = json.load(fh)
+    models = []
+    for item in payload["models"]:
+        m = SeqModel(**item["cfg"])
+        sd = {}
+        for k, meta in item["state_dict"].items():
+            t = torch.tensor(meta["data"], dtype=getattr(torch, meta["dtype"]))
+            sd[k] = t.reshape(meta["shape"]).to(map_location)
+        m.load_state_dict(sd)
+        m.eval()
+        models.append(m)
+    return models, payload
+
+
 # ==== 7. 指标 ====
 # 训练和推理共用这一份实现; 段号按设计文档固定, 避免后面整体重排。
 
@@ -597,6 +668,126 @@ def turnover(scores):
     if not changes:
         return float("nan")
     return float(np.mean(changes))
+
+
+# ==== 8. 训练 ====
+
+
+def rank_average(preds, min_names=1):
+    """按 section 对各模型的预测做百分位 rank 再平均。训练和推理共用这一个口径。"""
+    arrs = [np.asarray(p, dtype=np.float64) for p in preds]
+    if not arrs:
+        raise ValueError("rank_average 至少需要一个模型的预测")
+    acc = np.zeros(arrs[0].shape, dtype=np.float64)
+    for p in arrs:
+        acc += cross_section_ranks(p, min_names=min_names)
+    return acc / len(arrs)
+
+
+def fit_ensemble(accessor, targets, config, log=print):
+    """训练集成模型的唯一实现。
+
+    accessor(i) 返回第 i 个 section 的 [L, 股票, 特征] float32 窗口, 本函数不
+    关心数据从哪里来。targets 是
+    {"y": [S, 股票], "sections": [S], "train": idx, "val": idx, "train_sub": idx}。
+
+    损失、种子循环、按验证集 IC_IR 保留 best epoch、rank 平均集成都在这里。
+    turnover 只记录, 从不参与 epoch 选择。
+
+    返回 (models, metrics), metrics = {"val_ic", "val_ir", "turnover",
+    "n_val_sections"}。
+    """
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    seq_len = int(config["seq_len"])
+    ksec = int(config["ksec"])
+    n_feat = int(config.get("n_feat") or len(config.get("features") or FEATS))
+    wdecay = float(config.get("weight_decay", 1e-4))
+
+    y = np.asarray(targets["y"], dtype=np.float32)
+    sections = np.asarray(targets["sections"])
+    tr = np.asarray(targets["train"], dtype=int)
+    va = np.asarray(targets["val"], dtype=int)
+    tr_sub = np.asarray(targets["train_sub"], dtype=int)
+    Yr = cross_section_ranks(y)
+    Yz = cross_section_zscores(y)
+
+    def get(i):
+        x = np.ascontiguousarray(accessor(int(i))).transpose(1, 0, 2)
+        r = torch.from_numpy(np.ascontiguousarray(Yr[int(i)])).to(dev)
+        z = torch.from_numpy(np.ascontiguousarray(Yz[int(i)])).to(dev)
+        return (torch.from_numpy(np.ascontiguousarray(x)).to(dev),
+                torch.nan_to_num(r), torch.nan_to_num(z), torch.isfinite(r))
+
+    def predict(model, secs):
+        model.eval()
+        preds = []
+        with torch.no_grad():
+            for i in secs:
+                x, _, _, _ = get(i)
+                preds.append(model(x).cpu().numpy())
+        return np.stack(preds)
+
+    def report(pred, secs):
+        ic, ir = section_rank_ic(pred, y[secs], sections[secs])
+        return ic, ir, turnover(pred)
+
+    models = []
+    for seed in config["seeds"]:
+        torch.manual_seed(int(seed))
+        np.random.seed(int(seed))
+        model = SeqModel(n_feat=n_feat, seq_len=seq_len, d_model=int(config["d_model"]),
+                         nhead=int(config["nhead"]), nlayers=int(config["nlayers"]),
+                         dropout=float(config["dropout"])).to(dev)
+        opt = torch.optim.AdamW(model.parameters(), lr=float(config["lr"]),
+                                weight_decay=wdecay)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+            opt, int(config["epochs"]) * int(config["steps"]))
+        starts = np.arange(len(tr) - ksec)
+        best_ir, best_state = -9.0, None
+        for ep in range(int(config["epochs"])):
+            model.train()
+            rng = np.random.default_rng(int(seed) * 100 + ep)
+            pick = rng.choice(starts, size=min(int(config["steps"]), len(starts)),
+                              replace=False)
+            for st in pick:
+                chunk = tr[st:st + ksec]
+                xs, rs, zs, ms = zip(*[get(i) for i in chunk])
+                xs = torch.stack(xs); rs = torch.stack(rs)
+                zs = torch.stack(zs); ms = torch.stack(ms)
+                pred = model(xs)
+                pc = pred - (pred * ms).sum(1, keepdim=True) / ms.sum(1, keepdim=True).clamp(min=1)
+                yc = rs - (rs * ms).sum(1, keepdim=True) / ms.sum(1, keepdim=True).clamp(min=1)
+                num = (pc * yc * ms).sum(1)
+                den = (pc.pow(2) * ms).sum(1).sqrt() * (yc.pow(2) * ms).sum(1).sqrt() + 1e-6
+                loss = (1 - num / den).mean() + float(config["w_mse"]) * (
+                    ((pred - zs) ** 2 * ms).sum() / ms.sum().clamp(min=1))
+                if float(config["w_to"]) > 0 and ksec > 1:
+                    scale = pred.std(1, keepdim=True).clamp(min=1e-6)
+                    loss = loss + float(config["w_to"]) * (
+                        ((pred[1:] - pred[:-1]).abs() * ms[1:] / scale[1:]).sum()
+                        / ms[1:].sum().clamp(min=1))
+                opt.zero_grad(); loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step(); sched.step()
+            ic, ir, to = report(predict(model, va), va)
+            tric, _, _ = report(predict(model, tr_sub), tr_sub)
+            log(f"seed {seed} epoch {ep + 1} trainIC {tric:.4f} valIC {ic:.4f} "
+                f"valIR {ir:.3f} turnover {to:.4f}")
+            if ir > best_ir:
+                best_ir = ir
+                best_state = {k: v.detach().cpu().clone()
+                              for k, v in model.state_dict().items()}
+        if best_state is not None:
+            model.load_state_dict(best_state)
+        models.append(model)
+
+    ens = rank_average([predict(m, va) for m in models])
+    val_ic, val_ir = section_rank_ic(ens, y[va], sections[va])
+    metrics = {"val_ic": float(val_ic), "val_ir": float(val_ir),
+               "turnover": float(turnover(ens)), "n_val_sections": int(len(va))}
+    log(f"集成 valIC {metrics['val_ic']:.4f} valIR {metrics['val_ir']:.3f} "
+        f"turnover {metrics['turnover']:.4f} sections {metrics['n_val_sections']}")
+    return models, metrics
 
 
 def main(datasources, start_date, end_date):
