@@ -41,7 +41,7 @@ return r;
 第一步,往 xterm 的输入框派发 paste 事件:
 
 ```js
-const cmd = `cd ~/work/jinyi-cup && mkdir -p artifacts && python -u scripts/xxx.py > artifacts/xxx.log 2>&1`;
+const cmd = `cd ~/work/jinyi-cup && mkdir -p artifacts && python -u scripts/train_dev.py > artifacts/train.log 2>&1`;
 const r = await tools["chrome-devtools"].evaluate_script({
   pageId: PAGE_ID,
   function: `() => {
@@ -76,7 +76,7 @@ paste 和 Enter 必须分两次工具调用。紧跟在同一次调用里,回车
 
 约定(沿用仓库现状):
 
-- 脚本:`scripts/`,包括一次性的探查脚本(跑完不需要了再删)
+- 脚本:`scripts/` 只保留 `scripts/train_dev.py`(容器训练驱动);一次性的探查脚本贴在终端里跑,确实要留存就先放进 `scripts/`,跑完删掉
 - 大中间产物(张量、因子 CSV、日志):`artifacts/`,已加入 .gitignore
 - 模型权重:仓库根目录 `transformer_model.json`(被 .gitignore 排除,入库需 `git add -f`)
 - 只有真正用完即弃的临时文件才放 /tmp
@@ -86,7 +86,7 @@ paste 和 Enter 必须分两次工具调用。紧跟在同一次调用里,回车
 长任务脱离终端会话跑,tmux 服务器在 OOM 时会整个死掉,优先用 setsid:
 
 ```bash
-setsid nohup sh -c 'python -u scripts/xxx.py > artifacts/xxx.log 2>&1; echo "EXIT=$?" >> artifacts/xxx.log' > /dev/null 2>&1 < /dev/null &
+setsid nohup sh -c 'python -u scripts/train_dev.py > artifacts/train.log 2>&1; echo "EXIT=$?" >> artifacts/train.log' > /dev/null 2>&1 < /dev/null &
 ```
 
 末尾写 `EXIT=` 标记,轮询时靠它区分"跑完了"、"还在跑"、"被杀"(137 = SIGKILL,通常是 cgroup 内存耗尽)。
@@ -121,7 +121,16 @@ landing 页卡在"创建工作空间"且计时超过约 15 分钟时,抓控制�
 
 ## 提交比赛代码
 
-比赛页(`bigquant.com/square/competition/<id>`)上的"提交代码"按钮打开的对话框,文件是从 AIStudio 工作空间的文件树里勾选(不是本地上传)。流程:点"提交代码" -> 在 ant-tree 里逐个勾选文件(每次重新查 DOM)-> 原生 setter 填描述 -> 点"确定" -> 去"提交记录"确认出现新一笔。私榜阶段平台会用仓库里的 `train_and_save` 从零重训,提交前确认这个入口在平台上能跑通。
+比赛页(`bigquant.com/square/competition/<id>`)上的"提交代码"按钮打开的对话框,文件是从 AIStudio 工作空间的文件树里勾选(不是本地上传)。流程:点"提交代码" -> 在 ant-tree 里逐个勾选文件(每次重新查 DOM)-> 原生 setter 填描述 -> 点"确定" -> 去"提交记录"确认出现新一笔。
+
+提交包只有四个文件,每次勾全这四个:
+
+- `submission_main.py` —— 唯一的 Python 模块
+- `e2e_predict.ipynb` —— 提交 Notebook
+- `transformer_model.json` —— checkpoint(权重,被 .gitignore 排除)
+- `config.json` —— 超参
+
+平台加载这个 checkpoint 后只做推理,从不重训:评分入口是 `main(datasources, start_date, end_date)`,它只读 checkpoint 和 `config.json`。仓库里的 `train_and_save` 是训练入口,只为复现和合规检查存在,评分时不会被调用;不要为了"让平台重训"去改推理路径。checkpoint 与 config 不一致时加载直接抛 `ValueError`,换权重必须连 config 一起换。
 
 填写描述时,开头先写提交的日期时间(例如 `2026-10-17 21:28`),后面再写本次改动,方便在提交记录里区分不同版本。
 
