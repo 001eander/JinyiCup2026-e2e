@@ -70,15 +70,21 @@ class FitEnsembleTest(unittest.TestCase):
         self.assertTrue(calls, "accessor 应该被调用")
 
 
+TRAINING_TOKENS = ("for ep", "for epoch", "loss.backward", "AdamW",
+                   "clip_grad_norm_", "CosineAnnealingLR")
+
+
 class TrainAndSaveHasNoLoopTest(unittest.TestCase):
     def test_train_and_save_delegates_to_fit_ensemble(self):
-        import e2e_pipeline
-
-        src = inspect.getsource(e2e_pipeline.train_and_save)
-        for forbidden in ("for ep", "for epoch", "loss.backward", "AdamW",
-                          "clip_grad_norm_", "CosineAnnealingLR"):
+        src = inspect.getsource(sm.train_and_save)
+        for forbidden in TRAINING_TOKENS:
             self.assertNotIn(forbidden, src)
         self.assertIn("fit_ensemble", src)
+
+    def test_main_never_trains(self):
+        src = inspect.getsource(sm.main)
+        for forbidden in TRAINING_TOKENS + ("fit_ensemble", "train_and_save"):
+            self.assertNotIn(forbidden, src)
 
 
 if __name__ == "__main__":
