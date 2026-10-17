@@ -235,7 +235,12 @@ def _query_bars(table, sd, ed, insts):
 
 
 def load_bars(datasources, sd, ed, insts):
-    """返回 (bars, source)。优先注入的 30 分钟表; 没有则由注入的 1 分钟表聚合。"""
+    """返回 (bars, source)。优先注入的 30 分钟表; 没有则由注入的 1 分钟表聚合。
+
+    评测表由平台通过 datasources 逻辑名注入, 物理名会随公榜/私榜切换。评测表是
+    云端 stock schema (有 instrument/pre_close/5 档), 代码先按它查; 如果在本地用
+    下载的 e2e 裁剪表调试, 再回退到 28 列 schema。两种 schema 都归一成同一套特征。
+    """
     t30 = _table(datasources, "bar30m")
     if t30:
         try:

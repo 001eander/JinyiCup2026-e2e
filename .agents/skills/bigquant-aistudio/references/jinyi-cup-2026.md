@@ -16,6 +16,19 @@
 - 1 分钟表从 `09:16` 开始(含集合竞价),`09:31..11:30`、`13:01..15:00` 连续;5 分钟表从 `09:25` 开始
 - 这个市场是强反转的:日内动量 `close/pre_close - 1` 与未来 30 分钟收益的 IC 约 -0.07
 
+## 三类表 (不要混用)
+
+| 类型 | 表名 | 用途 | 结构 |
+| --- | --- | --- | --- |
+| 开发容器表 | `cpt_jyc_2026_stock_bar1m / 5m / 15m / 30m` | AIStudio 容器里开发、训练 | 42 列;`instrument` + `instrument_id`、`pre_close`、5 档盘口、float 元 |
+| 本地表 | `cpt_jyc_2026_e2e_bar1m / 5m / 15m / 30m` | 审核后下载到本地训练 | 28 列;只有 `instrument_id`、无 `pre_close`、3 档盘口、int 分、缺失 `-1` |
+| 评测表 | 由 `datasources` 逻辑名注入,物理名随公榜/私榜切换 | 平台重跑 `main` 时的数据 | 云端 stock schema;代码不得写死物理表名 |
+
+- `datasources` 的逻辑名只有 `bar1m / bar5m / bar15m / bar30m`,通过 `datasources["bar1m"]` 取表。
+- 股票池可以直接查 `cpt_jyc_2026_instruments`;标签表 `cpt_jyc_2026_vwap` 只用于开发训练。
+- 验证集在 `start_date` 之前额外提供一年历史,可用于滚动窗口、滞后项和序列模型;输出仍限制在 `start_date ~ end_date`。
+- 如果要在本地表上训练、再在云端评测,特征必须只用两边都有的列:前 3 档盘口、不用 `pre_close`、统一按 `instrument_id` 分组。云端表虽然多出 `pre_close` 和第 4/5 档,预测时也应忽略。
+
 ## 数据表
 
 - `cpt_jyc_2026_stock_bar1m / bar5m / bar15m / bar30m`:开发用全字段表,bar1m 共 42 列。含 `instrument` 与 `instrument_id`、`adjust_factor`、`pre_close`、OHLC、`deal_number`、`volume`、`amount`、5 档 `ask/bid_price`、`ask/bid_volume`、`ask/bid_num_orders`。价格是 float 元
