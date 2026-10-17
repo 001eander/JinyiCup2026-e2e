@@ -68,6 +68,15 @@ def main():
     print("e2e-1m factor", fac1.shape, fac1["date"].nunique(), flush=True)
     print("e2e-1m IC", rank_ic(fac1, labels(SHORT_START, SHORT_END, insts1)), flush=True)
 
+    # 3) 全字段 30 分钟表: 确认重构后原路径没有回归
+    ds_full = {"bar30m": "cpt_jyc_2026_stock_bar30m",
+               "bar1m": "cpt_jyc_2026_stock_bar1m",
+               "instruments": INST_TABLE}
+    fac_full = predict_factor(ds_full, SHORT_START, SHORT_END, MODEL_PATH)
+    insts_full = sorted(fac_full["instrument"].unique().tolist())
+    print("full-30m factor", fac_full.shape, fac_full["date"].nunique(), flush=True)
+    print("full-30m IC", rank_ic(fac_full, labels(SHORT_START, SHORT_END, insts_full)), flush=True)
+
 
 if __name__ == "__main__":
     main()
