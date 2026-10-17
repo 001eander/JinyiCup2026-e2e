@@ -19,7 +19,7 @@ from e2e_pipeline import MODEL_PATH, predict_factor  # noqa: E402
 START = "2022-01-01 00:00:00"
 END = "2022-03-01 23:59:59"
 SHORT_START = "2022-01-04 00:00:00"
-SHORT_END = "2022-01-14 23:59:59"
+SHORT_END = "2022-02-28 23:59:59"
 INST_TABLE = "cpt_jyc_2026_instruments"
 VWAP_TABLE = "cpt_jyc_2026_vwap"
 

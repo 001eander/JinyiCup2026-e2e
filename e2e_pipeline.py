@@ -197,7 +197,7 @@ def _prepare_e2e(b, insts):
 
 
 def _query_bars(table, sd, ed, insts):
-    """返回 (bars, schema)。优先按全字段表查; 列缺失时改查 e2e 裁剪表。"""
+    """返回 (raw, schema)。优先按全字段表查; 列缺失时改查 e2e 裁剪表。"""
     cols = ",".join(["date", "instrument"] + SNAPSHOT_COLS)
     try:
         b = dai.query(f"SELECT {cols} FROM {table}", filters={"date": [sd, ed], "instrument": insts}).df()
@@ -210,7 +210,9 @@ def _query_bars(table, sd, ed, insts):
     # e2e 表本身只含比赛股票池, 行数可控。
     cols = ",".join(["date", "instrument_id"] + _REDUCED_BAR_COLS)
     b = dai.query(f"SELECT {cols} FROM {table}", filters={"date": [sd, ed]}).df()
-    return _prepare_e2e(b, insts), "e2e"
+    if len(b):
+        b["date"] = pd.to_datetime(b["date"])
+    return b, "e2e"
 
 
 def load_bars(datasources, sd, ed, insts):
@@ -220,6 +222,8 @@ def load_bars(datasources, sd, ed, insts):
         try:
             b, schema = _query_bars(t30, sd, ed, insts)
             if len(b):
+                if schema == "e2e":
+                    b = _prepare_e2e(b, insts)
                 return b, f"30m-{schema}"
             print(f"[warn] 30 分钟表 {t30} 在区间内为空, 回退到 1 分钟聚合", flush=True)
         except Exception as exc:  # noqa: BLE001
@@ -227,16 +231,11 @@ def load_bars(datasources, sd, ed, insts):
     return _agg_from_1m(datasources, sd, ed, insts), "1m"
 
 
-def _agg_from_1m(datasources, sd, ed, insts):
-    """把 1 分钟 bar 聚合成截面 30 分钟 bar。
-
-    每个截面 t 的窗口是 (t-30min, t], 与训练侧口径一致。1 分钟表从 09:31 开始,
-    因此 09:30 截面没有可用的竞价 bar, 会沿用上一截面 (不引入未来数据)。
-    """
-    t1 = _table(datasources, "bar1m", required=True)
-    b1, _ = _query_bars(t1, sd, ed, insts)
-    b1["date"] = pd.to_datetime(b1["date"])
-    b1 = b1.sort_values(["instrument", "date"], kind="mergesort").reset_index(drop=True)
+def _aggregate_1m(b1, reduced):
+    """把 1 分钟 bar 按截面时点聚合成 30 分钟 bar (保留原始 schema 的列)。"""
+    key = "instrument_id" if reduced else "instrument"
+    cols = _REDUCED_BAR_COLS if reduced else SNAPSHOT_COLS
+    b1 = b1.sort_values([key, "date"], kind="mergesort").reset_index(drop=True)
     day = b1["date"].dt.normalize()
     offs = np.array([pd.Timedelta(hours=int(h[:2]), minutes=int(h[3:])).value for h in SECTION_TIMES], dtype="int64")
     tod = (b1["date"] - day).to_numpy().astype("datetime64[ns]").astype("int64")
@@ -244,8 +243,8 @@ def _agg_from_1m(datasources, sd, ed, insts):
     ok = idx < len(offs)
     b1 = b1.loc[ok].copy()
     b1["date"] = day.to_numpy()[ok] + offs[idx[ok]].astype("timedelta64[ns]")
-    b1 = b1.sort_values(["instrument", "date"], kind="mergesort")
-    g = b1.groupby(["instrument", "date"], sort=False)
+    b1 = b1.sort_values([key, "date"], kind="mergesort")
+    g = b1.groupby([key, "date"], sort=False)
     out = pd.DataFrame({
         "open": g["open"].first(),
         "high": g["high"].max(),
@@ -255,11 +254,38 @@ def _agg_from_1m(datasources, sd, ed, insts):
         "amount": g["amount"].sum(),
         "deal_number": g["deal_number"].sum(),
     })
-    for c in SNAPSHOT_COLS:
+    for c in cols:
         if c not in out.columns:
             out[c] = g[c].last()
     out = out.reset_index()
-    out["instrument"] = out["instrument"].astype(str)
+    return out
+
+
+def _agg_from_1m(datasources, sd, ed, insts):
+    """把 1 分钟 bar 聚合成截面 30 分钟 bar。
+
+    每个截面 t 的窗口是 (t-30min, t]; 按月分块查询以控制内存, 聚合后再统一
+    推导 pre_close, 避免各月第一天缺上一交易日收盘。
+    """
+    t1 = _table(datasources, "bar1m", required=True)
+    start, end = pd.Timestamp(sd).normalize(), pd.Timestamp(ed)
+    pieces, schema = [], None
+    while start <= end:
+        chunk_end = min(start + pd.DateOffset(months=1), end)
+        raw, sch = _query_bars(t1, start.strftime("%Y-%m-%d %H:%M:%S"),
+                               chunk_end.strftime("%Y-%m-%d %H:%M:%S"), insts)
+        if len(raw):
+            pieces.append(_aggregate_1m(raw, reduced=(sch == "e2e")))
+            schema = sch
+        start = chunk_end + pd.Timedelta(seconds=1)
+    if not pieces:
+        return pd.DataFrame(columns=["date", "instrument"] + SNAPSHOT_COLS)
+    key = "instrument_id" if schema == "e2e" else "instrument"
+    out = pd.concat(pieces, ignore_index=True).drop_duplicates([key, "date"])
+    if schema == "e2e":
+        out = _prepare_e2e(out, insts)
+    else:
+        out["instrument"] = out["instrument"].astype(str)
     return out[["date", "instrument"] + SNAPSHOT_COLS]
 
 
