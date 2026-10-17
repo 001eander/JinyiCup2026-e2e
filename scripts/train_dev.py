@@ -49,10 +49,8 @@ def main(argv=None):
     sm.train_and_save(DEV_DATASOURCES, config_path=args.config,
                       checkpoint_path=checkpoint)
 
-    from e2e_pipeline import predict_factor
-
-    factor = predict_factor(DEV_DATASOURCES, val_start, val_end,
-                            checkpoint_path=checkpoint, config=cfg)
+    factor = sm.predict_factor(DEV_DATASOURCES, val_start, val_end,
+                               checkpoint_path=checkpoint, config=cfg)
     out_dir = os.path.dirname(os.path.abspath(args.factor_csv))
     os.makedirs(out_dir, exist_ok=True)
     factor.to_csv(args.factor_csv, index=False)
