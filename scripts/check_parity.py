@@ -2,7 +2,8 @@ import sys, time
 import numpy as np, pandas as pd, torch
 sys.path.insert(0, "/home/aiuser/work/jinyi-cup")
 from e2e_model import load_weights
-from e2e_pipeline import DEFAULTS, predict_factor
+from e2e_pipeline import predict_factor
+from _dev_datasources import DEV_DATASOURCES
 
 X = np.load("artifacts/ds/X.npy", mmap_mode="r")
 times = np.load("artifacts/ds/times.npy")
@@ -12,7 +13,7 @@ sec_tidx = np.searchsorted(times, np.array(sec_t), side="right") - 1
 L = 8
 sd, ed = "2022-01-04 00:00:00", "2022-01-14 23:59:59"
 t0 = time.time()
-pf = predict_factor(dict(DEFAULTS), sd, ed, "/tmp/transformer_model.json")
+pf = predict_factor(dict(DEV_DATASOURCES), sd, ed, "/tmp/transformer_model.json")
 print("predict_factor rows %d sections %d %.0fs" % (len(pf), pf["date"].nunique(), time.time() - t0), flush=True)
 
 models, _ = load_weights("/tmp/transformer_model.json")

@@ -20,8 +20,9 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from e2e_model import SEQ_LEN, SeqModel, save_weights  # noqa: E402
-from e2e_pipeline import (DEFAULTS, build_tensor, load_bars, make_targets,  # noqa: E402
+from e2e_pipeline import (build_tensor, load_bars, make_targets,  # noqa: E402
                           section_frame, _ranks, _table)
+from _dev_datasources import DEV_DATASOURCES  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ARTIFACTS = os.path.join(REPO, "artifacts")
@@ -58,7 +59,7 @@ if a.rebuild or not os.path.exists(fX):
     import dai  # noqa: E402
     from e2e_model import FEATS, build_bar_features, cs_normalize_per_time  # noqa: E402
     t0 = time.time()
-    ds = dict(DEFAULTS)
+    ds = dict(DEV_DATASOURCES)
     insts = sorted(section_frame(ds, a.data_start, a.data_end, None)["instrument"].unique().tolist())
     sec = section_frame(ds, a.data_start, a.data_end, insts)
     tq = dai.query(f"SELECT DISTINCT date FROM {_table(ds, 'bar30m')}",

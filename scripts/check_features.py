@@ -15,7 +15,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
 from e2e_model import FEATS  # noqa: E402
-from e2e_pipeline import DEFAULTS, build_tensor, load_bars, section_frame  # noqa: E402
+from e2e_pipeline import build_tensor, load_bars, section_frame  # noqa: E402
+from _dev_datasources import DEV_DATASOURCES  # noqa: E402
 
 p = argparse.ArgumentParser()
 p.add_argument("--tensor_dir", default=os.path.join(REPO, "artifacts", "ds"))
@@ -29,7 +30,7 @@ times_c = np.load(os.path.join(a.tensor_dir, "times.npy"))
 insts_c = np.load(os.path.join(a.tensor_dir, "insts.npy"))
 print("cached", Xc.shape, "times", len(times_c), "insts", len(insts_c), flush=True)
 
-ds = dict(DEFAULTS)
+ds = dict(DEV_DATASOURCES)
 insts = list(insts_c)
 sec = section_frame(ds, a.start, a.end, insts)
 buf = (pd.Timestamp(a.start) - pd.Timedelta(days=a.buffer_days)).strftime("%Y-%m-%d")

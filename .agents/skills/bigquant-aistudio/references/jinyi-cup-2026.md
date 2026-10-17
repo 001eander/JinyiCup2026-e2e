@@ -39,6 +39,7 @@
 ## 交付物
 
 - `main(datasources, start_date, end_date)` 完成全部计算,输出且仅输出 `date / instrument / factor` 三列
+- 验证集环境没有正式行情表的权限: `datasources` 里的表名是唯一数据来源,禁止在代码里写死 `cpt_jyc_2026_stock_bar1m` / `bar30m` / `vwap`。解析不到时应显式报错,不要回退到正式表名。股票池表 `cpt_jyc_2026_instruments` 官方 demo 直接查询,可作为元数据回退
 - 模型权重存成 JSON 文本随包提交,不超过 50MB
 - 私榜阶段平台在隔离环境用 `train_and_save` 从零重训,冻结后不许改代码、参数、依赖、随机种子。训练脚本必须自成一体、可复现
 

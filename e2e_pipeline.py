@@ -9,6 +9,7 @@
 """
 
 import os
+import re
 import time
 
 import dai
@@ -21,13 +22,6 @@ from e2e_model import (
     cs_normalize_per_time, load_weights, save_weights,
 )
 
-DEFAULTS = {
-    "bar30m": "cpt_jyc_2026_stock_bar30m",
-    "bar1m": "cpt_jyc_2026_stock_bar1m",
-    "instruments": "cpt_jyc_2026_instruments",
-    "vwap": "cpt_jyc_2026_vwap",
-}
-
 HP = dict(seq_len=SEQ_LEN, d_model=64, nhead=4, nlayers=2, dropout=0.2, w_mse=1.0,
           w_to=0.3, epochs=8, steps=400, ksec=8, lr=1e-3, seeds=(0, 1, 2),
           train_start="2020-01-01 00:00:00", train_end="2024-12-31 23:59:59",
@@ -35,14 +29,86 @@ HP = dict(seq_len=SEQ_LEN, d_model=64, nhead=4, nlayers=2, dropout=0.2, w_mse=1.
 
 MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "transformer_model.json")
 
+# 平台注入的 datasources 才是唯一数据来源: 行情/标签表只从注入的映射里解析,
+# 绝不回退到正式环境的表名 (验证集环境没有这些表的权限)。
+_ENV_INSTRUMENTS = "JYC_INSTRUMENTS_TABLE"
+_ENV_VWAP = "JYC_VWAP_TABLE"
 
-def _table(datasources, key):
-    return datasources.get(key) or DEFAULTS[key]
+# 每个逻辑数据源可接受的键名/表名片段 (统一转成小写字母数字后做匹配)
+_SOURCE_ALIASES = {
+    "bar30m": ("bar30m", "30m"),
+    "bar1m": ("bar1m", "1m"),
+    "instruments": ("instruments", "instrument", "universe", "pool"),
+    "vwap": ("vwap", "label"),
+}
+
+
+def _norm(s):
+    return re.sub(r"[^a-z0-9]", "", str(s).lower())
+
+
+def _iter_sources(datasources):
+    """把平台传入的 datasources 统一成 [(键, 表名), ...]。"""
+    if datasources is None:
+        return []
+    if hasattr(datasources, "items"):
+        items = list(datasources.items())
+    elif isinstance(datasources, (list, tuple, set, frozenset)):
+        items = [(None, v) for v in datasources]
+    elif hasattr(datasources, "_asdict"):
+        items = list(datasources._asdict().items())
+    elif hasattr(datasources, "__dict__") and not isinstance(datasources, (str, bytes)):
+        items = [(k, v) for k, v in vars(datasources).items() if not k.startswith("_")]
+    else:
+        items = [(None, datasources)]
+
+    out = []
+    for k, v in items:
+        name = v
+        if hasattr(v, "items") and not isinstance(v, (str, bytes)):
+            name = v.get("table") or v.get("name") or v.get("id") if hasattr(v, "get") else None
+        elif not isinstance(v, (str, bytes)) and hasattr(v, "name"):
+            name = v.name
+        if name is None:
+            continue
+        name = str(name).strip()
+        if name:
+            out.append(("" if k is None else str(k), name))
+    return out
+
+
+def _table(datasources, key, default=None, required=False):
+    """从注入的 datasources 里解析逻辑数据源对应的表名。
+
+    先按语义键精确匹配, 再按键名/表名里的片段匹配, 兼容平台把表名直接当键
+    (例如 {'stock_bar1m': '..._val_stock_bar1m'}) 以及只注入部分表的情况。
+    找不到时用 default (只用于股票池这类元数据表); required=True 则直接报错,
+    避免静默去读正式环境里没有权限的表。
+    """
+    items = _iter_sources(datasources)
+    want = _norm(key)
+    for k, v in items:
+        if _norm(k) == want:
+            return v
+    for alias in _SOURCE_ALIASES[key]:
+        a = _norm(alias)
+        for k, v in items:
+            if a and (a in _norm(k) or a in _norm(v)):
+                return v
+    if default is not None:
+        print(f"[warn] datasources 未提供 {key}, 使用 {default}", flush=True)
+        return default
+    if required:
+        keys = ", ".join(f"{k}={v}" for k, v in items) or "<空>"
+        raise KeyError(f"datasources 缺少 {key} 表 (平台注入: {keys}); "
+                       f"不会自动读取正式环境的数据表")
+    return None
 
 
 def section_frame(datasources, sd, ed, insts=None):
     """比赛的 30 分钟截面时点表 (date, instrument)。"""
-    t = _table(datasources, "instruments")
+    # 股票池是元数据, 公榜/私榜一致; 平台没注入时才回退到比赛的股票池表。
+    t = _table(datasources, "instruments", default=os.environ.get(_ENV_INSTRUMENTS, "cpt_jyc_2026_instruments"))
     filters = {"date": [sd, ed]}
     if insts is not None:
         filters["instrument"] = insts
@@ -52,16 +118,18 @@ def section_frame(datasources, sd, ed, insts=None):
 
 
 def load_bars(datasources, sd, ed, insts):
-    """返回 (bars, source)。优先 30 分钟表; 缺失时由 1 分钟表聚合。"""
+    """返回 (bars, source)。优先注入的 30 分钟表; 没有则由注入的 1 分钟表聚合。"""
     cols = ",".join(["date", "instrument"] + SNAPSHOT_COLS)
     t30 = _table(datasources, "bar30m")
-    try:
-        b = dai.query(f"SELECT {cols} FROM {t30}", filters={"date": [sd, ed], "instrument": insts}).df()
-        if len(b):
-            b["date"] = pd.to_datetime(b["date"])
-            return b, "30m"
-    except Exception as exc:  # noqa: BLE001
-        print(f"[warn] 30 分钟表不可用({exc!r}), 回退到 1 分钟聚合", flush=True)
+    if t30:
+        try:
+            b = dai.query(f"SELECT {cols} FROM {t30}", filters={"date": [sd, ed], "instrument": insts}).df()
+            if len(b):
+                b["date"] = pd.to_datetime(b["date"])
+                return b, "30m"
+            print(f"[warn] 30 分钟表 {t30} 在区间内为空, 回退到 1 分钟聚合", flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] 30 分钟表 {t30} 不可用({exc!r}), 回退到 1 分钟聚合", flush=True)
     return _agg_from_1m(datasources, sd, ed, insts), "1m"
 
 
@@ -71,7 +139,7 @@ def _agg_from_1m(datasources, sd, ed, insts):
     每个截面 t 的窗口是 (t-30min, t], 与训练侧口径一致。1 分钟表从 09:31 开始,
     因此 09:30 截面没有可用的竞价 bar, 会沿用上一截面 (不引入未来数据)。
     """
-    t1 = _table(datasources, "bar1m")
+    t1 = _table(datasources, "bar1m", required=True)
     cols = ",".join(["date", "instrument"] + SNAPSHOT_COLS)
     b1 = dai.query(f"SELECT {cols} FROM {t1}", filters={"date": [sd, ed], "instrument": insts}).df()
     b1["date"] = pd.to_datetime(b1["date"])
@@ -173,7 +241,10 @@ def train_and_save(datasources, model_path=None, hp=None, val_start="2022-01-01"
     bars, src = load_bars(datasources, buf, data_end, insts)
     log(f"bars {len(bars)} source={src} instruments={len(insts)} 区间 {sd}~{data_end}")
     X, sec, sec_tidx = build_tensor(bars, sec, insts)
-    lb = dai.query(f"SELECT date, instrument, vwap_return FROM {_table(datasources, 'vwap')}",
+    vwap_table = _table(datasources, "vwap", default=os.environ.get(_ENV_VWAP, ""))
+    if not vwap_table:
+        raise KeyError("datasources 缺少 vwap 标签表; 训练无法构造目标")
+    lb = dai.query(f"SELECT date, instrument, vwap_return FROM {vwap_table}",
                    filters={"date": [sd, data_end], "instrument": insts}).df()
     Y = make_targets(lb, sec, insts)
     Yr, Yz = _ranks(Y)
