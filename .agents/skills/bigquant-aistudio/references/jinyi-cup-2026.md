@@ -13,12 +13,14 @@
 - `vwap_return` 是未来 30 分钟 VWAP 收益,横截面标准差约 44bp
 - 截面时点每天 8 个:09:30 / 10:00 / 10:30 / 11:00 / 11:30 / 13:30 / 14:00 / 14:30
 - 30 分钟表 `cpt_jyc_2026_stock_bar30m` 的 bar 结束时刻是 `09:25, 10:00, ..., 15:00`;09:30 截面对应 09:25 的集合竞价 bar,结构与其余截面不同(实测该档 IC 明显偏低)
+- 1 分钟表从 `09:16` 开始(含集合竞价),`09:31..11:30`、`13:01..15:00` 连续;5 分钟表从 `09:25` 开始
 - 这个市场是强反转的:日内动量 `close/pre_close - 1` 与未来 30 分钟收益的 IC 约 -0.07
 
 ## 数据表
 
-- `cpt_jyc_2026_stock_bar1m / bar5m / bar15m / bar30m`:bar1m 有 40 多个字段,含 `adjust_factor`、`pre_close`、`deal_number`、5 档 `ask/bid_price`、`ask/bid_volume`、`ask/bid_num_orders`
-- `cpt_jyc_2026_instruments`:比赛股票池,每个截面约 999 只
+- `cpt_jyc_2026_stock_bar1m / bar5m / bar15m / bar30m`:开发用全字段表,bar1m 共 42 列。含 `instrument` 与 `instrument_id`、`adjust_factor`、`pre_close`、OHLC、`deal_number`、`volume`、`amount`、5 档 `ask/bid_price`、`ask/bid_volume`、`ask/bid_num_orders`。价格是 float 元
+- `cpt_jyc_2026_e2e_bar1m / bar5m / bar15m / bar30m`:端到端赛道供下载的裁剪表,共 28 列。只有 `instrument_id`(没有 `instrument`),没有 `pre_close`,盘口只有 3 档;价格/金额是 int32/int64 分(元×100),缺失值为 `-1`。30 分钟 bar 时点与全字段表一致(`09:25, 10:00, ..., 15:00`)
+- `cpt_jyc_2026_instruments`:比赛股票池,字段 `date / instrument / name`,每个截面约 999 只;没有 `instrument_id`
 - `cpt_jyc_2026_exposure`:风格暴露
 - 查询方式:
 
@@ -38,7 +40,8 @@
 
 ## 交付物
 
-- `main(datasources, start_date, end_date)` 完成全部计算,输出且仅输出 `date / instrument / factor` 三列
+- `main(datasources, start_date, end_date)` 完成全部计算,输出且仅输出 `date / instrument / factor` 三列。赛事介绍文字写的是 `score`,但官方 demo 和已成功评分的提交都用 `factor`,平台按 `factor` 处理
+- `date` 必须是约定的 30 分钟采样时点(精确到分钟);每个截面缺失率不超过 40%;不得有重复键、inf 或未来时间
 - 验证集环境没有正式行情表的权限: `datasources` 里的表名是唯一数据来源,禁止在代码里写死 `cpt_jyc_2026_stock_bar1m` / `bar30m` / `vwap`。解析不到时应显式报错,不要回退到正式表名。股票池表 `cpt_jyc_2026_instruments` 官方 demo 直接查询,可作为元数据回退
 - 模型权重存成 JSON 文本随包提交,不超过 50MB
 - 私榜阶段平台在隔离环境用 `train_and_save` 从零重训,冻结后不许改代码、参数、依赖、随机种子。训练脚本必须自成一体、可复现
