@@ -8,6 +8,7 @@
 - 只使用计算时点及此前可获得的信息; 训练/验证的时间区间互不重叠。
 """
 
+import json
 import os
 import re
 import time
@@ -41,6 +42,36 @@ _SOURCE_ALIASES = {
     "instruments": ("instruments", "instrument", "universe", "pool"),
     "vwap": ("vwap", "label"),
 }
+
+# 端到端赛道供下载的 e2e_* 表只有 28 列: 没有 instrument (只有 instrument_id)、
+# 没有 pre_close、盘口只有 3 档, 价格/金额是分, 缺失值为 -1。下面用于把这种表
+# 归一成和全字段表相同的 SNAPSHOT_COLS, 推理路径因此可以共用。
+_REDUCED_BAR_COLS = [
+    "adjust_factor", "open", "high", "low", "close", "deal_number", "volume", "amount",
+    "ask_price1", "ask_price2", "ask_price3",
+    "bid_price1", "bid_price2", "bid_price3",
+    "ask_volume1", "ask_volume2", "ask_volume3",
+    "bid_volume1", "bid_volume2", "bid_volume3",
+    "ask_num_orders1", "ask_num_orders2", "ask_num_orders3",
+    "bid_num_orders1", "bid_num_orders2", "bid_num_orders3",
+]
+_REDUCED_PRICE_COLS = [
+    "open", "high", "low", "close", "amount",
+    "ask_price1", "ask_price2", "ask_price3",
+    "bid_price1", "bid_price2", "bid_price3",
+]
+_INSTRUMENT_MAP = None
+
+
+def _instrument_map():
+    """instrument_id -> instrument, 从全字段开发表生成, 同一 ID 跨年份稳定。"""
+    global _INSTRUMENT_MAP
+    if _INSTRUMENT_MAP is None:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "instrument_map.json")
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+        _INSTRUMENT_MAP = {str(k): int(v) for k, v in raw.items()}
+    return _INSTRUMENT_MAP
 
 
 def _norm(s):
@@ -117,16 +148,79 @@ def section_frame(datasources, sd, ed, insts=None):
     return sec.drop_duplicates(["date", "instrument"]).sort_values(["date", "instrument"])
 
 
+def _prepare_e2e(b, insts):
+    """把 28 列的 e2e 裁剪表补齐成和全字段表一致的 SNAPSHOT_COLS。
+
+    - instrument_id 用随包提交的 instrument_map.json 映射成 instrument
+    - 价格/金额从分转成元, 缺失值 -1 转 NaN
+    - 盘口 3 档补成 5 档 (4/5 档价格沿用 3 档, 量与委托笔数在 3/4/5 档均分)
+    - pre_close 用上一交易日最后一根 close, 并按 adjust_factor 变化调整
+    """
+    inv = {v: k for k, v in _instrument_map().items()}
+    b = b.copy()
+    b["instrument"] = b["instrument_id"].map(inv)
+    b = b.dropna(subset=["instrument"])
+    b["instrument"] = b["instrument"].astype(str)
+    if insts is not None and len(insts):
+        b = b[b["instrument"].isin(set(insts))]
+    b["date"] = pd.to_datetime(b["date"])
+
+    for c in _REDUCED_PRICE_COLS:
+        b[c] = b[c].astype("float64") / 100.0
+        b.loc[b[c] < 0, c] = np.nan
+    for c in ("volume", "deal_number"):
+        b[c] = b[c].astype("float64")
+        b.loc[b[c] < 0, c] = np.nan
+
+    for side in ("ask", "bid"):
+        for i in (4, 5):
+            b[f"{side}_price{i}"] = b[f"{side}_price3"]
+            b[f"{side}_volume{i}"] = b[f"{side}_volume3"] / 3.0
+            b[f"{side}_num_orders{i}"] = b[f"{side}_num_orders3"] / 3.0
+        b[f"{side}_volume3"] = b[f"{side}_volume3"] / 3.0
+        b[f"{side}_num_orders3"] = b[f"{side}_num_orders3"] / 3.0
+
+    b = b.sort_values(["instrument", "date"], kind="mergesort").reset_index(drop=True)
+    day = b["date"].dt.normalize()
+    g = b.groupby("instrument", sort=False)
+    prev_close = g["close"].shift(1)
+    prev_adj = g["adjust_factor"].shift(1)
+    first = b.groupby(["instrument", day], sort=False).head(1).index
+    pre = pd.Series(np.nan, index=b.index)
+    ratio = pd.Series(1.0, index=b.index)
+    pre.loc[first] = prev_close.loc[first].to_numpy()
+    ratio.loc[first] = (b.loc[first, "adjust_factor"] / prev_adj.loc[first]).to_numpy()
+    pre = pre * ratio
+    b["pre_close"] = pre.groupby([b["instrument"], day], sort=False).transform("ffill")
+    b["pre_close"] = b["pre_close"].fillna(b["open"])
+    return b[["date", "instrument"] + SNAPSHOT_COLS]
+
+
+def _query_bars(table, sd, ed, insts):
+    """返回 (bars, schema)。优先按全字段表查; 列缺失时改查 e2e 裁剪表。"""
+    cols = ",".join(["date", "instrument"] + SNAPSHOT_COLS)
+    try:
+        b = dai.query(f"SELECT {cols} FROM {table}", filters={"date": [sd, ed], "instrument": insts}).df()
+        if len(b):
+            b["date"] = pd.to_datetime(b["date"])
+        return b, "full"
+    except Exception as exc:  # noqa: BLE001
+        print(f"[warn] {table} 不是全字段表({exc!r}), 尝试 e2e 裁剪表", flush=True)
+    # instrument_id 不支持放在 filters 里 (会触发 BigDB 断言), 只按日期过滤;
+    # e2e 表本身只含比赛股票池, 行数可控。
+    cols = ",".join(["date", "instrument_id"] + _REDUCED_BAR_COLS)
+    b = dai.query(f"SELECT {cols} FROM {table}", filters={"date": [sd, ed]}).df()
+    return _prepare_e2e(b, insts), "e2e"
+
+
 def load_bars(datasources, sd, ed, insts):
     """返回 (bars, source)。优先注入的 30 分钟表; 没有则由注入的 1 分钟表聚合。"""
-    cols = ",".join(["date", "instrument"] + SNAPSHOT_COLS)
     t30 = _table(datasources, "bar30m")
     if t30:
         try:
-            b = dai.query(f"SELECT {cols} FROM {t30}", filters={"date": [sd, ed], "instrument": insts}).df()
+            b, schema = _query_bars(t30, sd, ed, insts)
             if len(b):
-                b["date"] = pd.to_datetime(b["date"])
-                return b, "30m"
+                return b, f"30m-{schema}"
             print(f"[warn] 30 分钟表 {t30} 在区间内为空, 回退到 1 分钟聚合", flush=True)
         except Exception as exc:  # noqa: BLE001
             print(f"[warn] 30 分钟表 {t30} 不可用({exc!r}), 回退到 1 分钟聚合", flush=True)
@@ -140,8 +234,7 @@ def _agg_from_1m(datasources, sd, ed, insts):
     因此 09:30 截面没有可用的竞价 bar, 会沿用上一截面 (不引入未来数据)。
     """
     t1 = _table(datasources, "bar1m", required=True)
-    cols = ",".join(["date", "instrument"] + SNAPSHOT_COLS)
-    b1 = dai.query(f"SELECT {cols} FROM {t1}", filters={"date": [sd, ed], "instrument": insts}).df()
+    b1, _ = _query_bars(t1, sd, ed, insts)
     b1["date"] = pd.to_datetime(b1["date"])
     b1 = b1.sort_values(["instrument", "date"], kind="mergesort").reset_index(drop=True)
     day = b1["date"].dt.normalize()
