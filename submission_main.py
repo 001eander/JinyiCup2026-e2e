@@ -7,16 +7,191 @@
 - 包内 `datasources` 是唯一的行情数据来源, 不回退到任何写死的行情表 (ADR-0002)。
 """
 
+import hashlib
 import json
+import os
 import re
 import sys
 import warnings
+from datetime import datetime
 
 import dai
 import numpy as np
 import pandas as pd
 import torch
 from torch import nn
+
+# ==== 1. 配置 ====
+
+MODULE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(MODULE_DIR, "config.json")
+MODEL_PATH = os.path.join(MODULE_DIR, "transformer_model.json")
+
+# config.json 的扁平 schema; 缺任何一项都直接报错, 代码里不留同名默认值。
+REQUIRED_KEYS = (
+    "seq_len", "d_model", "nhead", "nlayers", "dropout", "weight_decay",
+    "w_mse", "w_to", "epochs", "steps", "ksec", "lr", "seeds",
+    "train_start", "train_end", "val_start", "val_end", "buffer_days",
+    "section_times", "features", "datasources",
+)
+
+DATASOURCE_KEYS = ("bar30m", "bar1m", "instruments", "vwap")
+
+LEVELS = (1, 2, 3, 4, 5)
+
+
+def feature_names():
+    """可计算的全部特征名, 顺序即历史 FEATS 顺序; config 只从中挑选和排序。"""
+    names = ["ret1", "r2", "r4", "r8", "rday", "gap", "hilo", "clv", "vwapdev", "vwappos"]
+    for i in LEVELS:
+        names += [f"bpx{i}", f"apx{i}", f"bvl{i}", f"avl{i}", f"bno{i}", f"ano{i}"]
+    names += ["imb5", "oimb5", "imb5d", "oimb5d", "spread", "sprddev", "volr", "amtr",
+              "volsr", "logvol", "logamt", "logtr", "avgtradesz", "depth", "cntdepth",
+              "volsd", "relhigh", "rvol"]
+    return names
+
+
+FEATURE_NAMES = feature_names()
+
+
+def _config_time(value, name):
+    try:
+        return datetime.fromisoformat(str(value))
+    except ValueError:
+        raise ValueError(f"config {name}={value!r} 不是 ISO 时间") from None
+
+
+def validate_config(cfg):
+    """校验一份 config; 任何一项不合法都抛 ValueError, 不做静默修补。"""
+    if not isinstance(cfg, dict):
+        raise ValueError(f"config 必须是对象, 收到 {type(cfg).__name__}")
+    missing = [k for k in REQUIRED_KEYS if k not in cfg]
+    if missing:
+        raise ValueError(f"config 缺少键: {', '.join(missing)}")
+
+    for key in ("seq_len", "d_model", "nhead", "nlayers", "epochs", "steps", "ksec"):
+        value = cfg[key]
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            raise ValueError(f"config {key} 必须是正整数, 收到 {value!r}")
+    if int(cfg["d_model"]) % int(cfg["nhead"]):
+        raise ValueError(f"config d_model {cfg['d_model']} 不能被 nhead {cfg['nhead']} 整除")
+    if not isinstance(cfg["buffer_days"], int) or isinstance(cfg["buffer_days"], bool) \
+            or cfg["buffer_days"] < 0:
+        raise ValueError(f"config buffer_days 必须是非负整数, 收到 {cfg['buffer_days']!r}")
+    for key in ("lr", "dropout", "weight_decay", "w_mse", "w_to"):
+        value = cfg[key]
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
+            raise ValueError(f"config {key} 必须是非负数, 收到 {value!r}")
+    if float(cfg["lr"]) <= 0:
+        raise ValueError(f"config lr 必须为正数, 收到 {cfg['lr']!r}")
+    if not 0.0 <= float(cfg["dropout"]) < 1.0:
+        raise ValueError(f"config dropout 必须在 [0, 1), 收到 {cfg['dropout']!r}")
+
+    seeds = cfg["seeds"]
+    if not isinstance(seeds, (list, tuple)) or not seeds:
+        raise ValueError(f"config seeds 必须是非空列表, 收到 {seeds!r}")
+    for seed in seeds:
+        if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
+            raise ValueError(f"config seeds 必须是非负整数, 收到 {seed!r}")
+
+    times = cfg["section_times"]
+    if not isinstance(times, (list, tuple)) or not times:
+        raise ValueError("config section_times 必须是非空列表")
+    parsed = []
+    for stamp in times:
+        try:
+            parsed.append(datetime.strptime(str(stamp), "%H:%M"))
+        except ValueError:
+            raise ValueError(f"config section_times 含非法时刻 {stamp!r} (格式 HH:MM)") from None
+    if any(b <= a for a, b in zip(parsed, parsed[1:])):
+        raise ValueError(f"config section_times 必须严格递增且不重复, 收到 {list(times)!r}")
+
+    features = cfg["features"]
+    if not isinstance(features, (list, tuple)) or not features:
+        raise ValueError("config features 必须是非空列表")
+    if len(set(features)) != len(features):
+        raise ValueError(f"config features 含重复项: {list(features)!r}")
+    unknown = [name for name in features if name not in FEATURE_NAMES]
+    if unknown:
+        raise ValueError(f"config features 含未知特征 {', '.join(unknown)}; "
+                         f"可选特征共 {len(FEATURE_NAMES)} 个")
+
+    train_start = _config_time(cfg["train_start"], "train_start")
+    train_end = _config_time(cfg["train_end"], "train_end")
+    val_start = _config_time(cfg["val_start"], "val_start")
+    val_end = _config_time(cfg["val_end"], "val_end")
+    if train_end <= train_start:
+        raise ValueError(f"config train_end {cfg['train_end']!r} 必须晚于 "
+                         f"train_start {cfg['train_start']!r}")
+    if val_end <= val_start:
+        raise ValueError(f"config val_end {cfg['val_end']!r} 必须晚于 "
+                         f"val_start {cfg['val_start']!r}")
+    if val_start <= train_start:
+        raise ValueError(f"config val_start {cfg['val_start']!r} 必须晚于 "
+                         f"train_start {cfg['train_start']!r}")
+    if val_end > train_end:
+        raise ValueError(f"config val_end {cfg['val_end']!r} 超出数据区间末端 "
+                         f"train_end {cfg['train_end']!r}")
+
+    sources = cfg["datasources"]
+    if not isinstance(sources, dict):
+        raise ValueError("config datasources 必须是对象")
+    missing_sources = [k for k in DATASOURCE_KEYS if k not in sources]
+    if missing_sources:
+        raise ValueError(f"config datasources 缺少逻辑键: {', '.join(missing_sources)}")
+    for key in DATASOURCE_KEYS:
+        if not isinstance(sources[key], str) or not sources[key].strip():
+            raise ValueError(f"config datasources.{key} 必须是非空字符串")
+
+
+def load_config(path=None):
+    """读 config.json 并校验; path 省略时读模块同目录的 config.json。"""
+    path = CONFIG_PATH if path is None else path
+    with open(path, "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    try:
+        validate_config(cfg)
+    except ValueError as exc:
+        raise ValueError(f"config {path} 无效: {exc}") from None
+    return cfg
+
+
+def config_hash(cfg):
+    """配置快照的 sha256, 规范化为排序键、紧凑分隔的 JSON。"""
+    text = json.dumps(cfg, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def validate_checkpoint(payload, config, path=""):
+    """比对 checkpoint 快照与当前 config, 所有不一致合并进一个 ValueError。"""
+    label = path or "<内存>"
+    problems = []
+    features = payload.get("features")
+    if features is None or list(features) != list(config["features"]):
+        problems.append(
+            f"features 不一致 (checkpoint {len(features or [])} 个, "
+            f"config {len(config['features'])} 个)")
+    if payload.get("seq_len") != config["seq_len"]:
+        problems.append(f"seq_len 不一致 (checkpoint {payload.get('seq_len')}, "
+                        f"config {config['seq_len']})")
+    section_times = payload.get("section_times")
+    if section_times is None or list(section_times) != list(config["section_times"]):
+        problems.append(f"section_times 不一致 (checkpoint {section_times}, "
+                        f"config {config['section_times']})")
+    expected = config_hash(config)
+    if payload.get("config_hash") != expected:
+        problems.append(f"config_hash 不一致 (checkpoint {payload.get('config_hash')}, "
+                        f"config {expected})")
+    if problems:
+        raise ValueError(f"checkpoint {label} 与 config 不一致: " + "; ".join(problems))
+
+
+# 模块加载时只读一次; 之后所有入口都以这份或显式传入的 config 为准。
+TRAIN_CONFIG = load_config(CONFIG_PATH)
+
+# 只读便利别名; 计算路径一律用调用方传入的 config。
+FEATS = TRAIN_CONFIG["features"]
+
 
 # ==== 2. 数据源解析 ====
 
@@ -128,8 +303,6 @@ def section_frame(datasources, start, end, instruments=None):
 
 # ==== 3. bar 加载 ====
 
-SECTION_TIMES = ("09:30", "10:00", "10:30", "11:00", "11:30", "13:30", "14:00", "14:30")
-
 SNAPSHOT_COLS = [
     "pre_close", "open", "high", "low", "close", "deal_number", "volume", "amount",
     "ask_price1", "ask_price2", "ask_price3", "ask_price4", "ask_price5",
@@ -141,10 +314,10 @@ SNAPSHOT_COLS = [
 ]
 
 
-def _section_offsets():
-    """截面时刻相对当日零点的纳秒偏移。"""
+def _section_offsets(section_times):
+    """截面时刻相对当日零点的纳秒偏移; 时刻来自 config, 不读模块级常量。"""
     return np.array([(int(t[:2]) * 3600 + int(t[3:6]) * 60) * 1_000_000_000
-                     for t in SECTION_TIMES], dtype="int64")
+                     for t in section_times], dtype="int64")
 
 
 def _day_ns(stamps):
@@ -153,12 +326,12 @@ def _day_ns(stamps):
             .to_numpy().astype("datetime64[ns]").astype("int64"))
 
 
-def _section_ends(stamps):
-    """把分钟时间戳映射到当天不小于它的最早截面时刻, 超过 14:30 的丢弃。"""
+def _section_ends(stamps, section_times):
+    """把分钟时间戳映射到当天不小于它的最早截面时刻, 超过最后一个截面时刻的丢弃。"""
     stamps = pd.DatetimeIndex(pd.to_datetime(stamps))
     if len(stamps) == 0:
         return np.array([], dtype="datetime64[ns]")
-    offs = _section_offsets()
+    offs = _section_offsets(section_times)
     day = _day_ns(stamps)
     tod = stamps.to_numpy().astype("datetime64[ns]").astype("int64") - day
     idx = np.searchsorted(offs, tod, side="left")
@@ -214,12 +387,12 @@ def _empty_bars():
     return pd.DataFrame(columns=["date", "instrument"] + SNAPSHOT_COLS)
 
 
-def _aggregate_1m(raw):
+def _aggregate_1m(raw, section_times):
     """把 1 分钟 bar 按截面结束时刻聚合 (窗口 (t-30min, t])。"""
     if len(raw) == 0:
         return _empty_bars()
     b = raw.sort_values(["instrument", "date"], kind="mergesort").reset_index(drop=True)
-    offs = _section_offsets()
+    offs = _section_offsets(section_times)
     day = _day_ns(b["date"])
     tod = b["date"].to_numpy().astype("datetime64[ns]").astype("int64") - day
     idx = np.searchsorted(offs, tod, side="left")
@@ -245,19 +418,22 @@ def _aggregate_1m(raw):
     return out.reset_index()[["date", "instrument"] + SNAPSHOT_COLS]
 
 
-def load_bars(datasources, start, end, instruments):
+def load_bars(datasources, start, end, instruments, cfg=None):
     """返回 (bars, source)。优先注入的 30 分钟表; 为空或未注入时由 1 分钟表聚合。
 
     只接受全字段结构: 查询失败或缺少 instrument / 任一快照列都立刻抛 ValueError,
     并在消息里带上物理表名。没有 28 列适配, 也没有模块级 schema 缓存。
+    config 省略时用模块加载的 TRAIN_CONFIG, 1 分钟聚合的截面时刻从它取。
     """
-    t30 = resolve_table(datasources, "bar30m")
+    cfg = TRAIN_CONFIG if cfg is None else cfg
+    keys = cfg["datasources"]
+    t30 = resolve_table(datasources, keys["bar30m"])
     if t30:
         bars = _query_bar_rows(t30, start, end, instruments)
         if len(bars):
             return bars[["date", "instrument"] + SNAPSHOT_COLS], "30m"
         print(f"[warn] 30 分钟表 {t30} 在区间内为空, 改用 1 分钟聚合", flush=True)
-    t1 = resolve_table(datasources, "bar1m", required=True)
+    t1 = resolve_table(datasources, keys["bar1m"], required=True)
     lo, hi = pd.Timestamp(start), pd.Timestamp(end)
     pieces, cursor = [], lo.normalize()
     while cursor <= hi:
@@ -266,7 +442,7 @@ def load_bars(datasources, start, end, instruments):
                               (cursor - pd.Timedelta(days=10)).strftime("%Y-%m-%d %H:%M:%S"),
                               chunk_end.strftime("%Y-%m-%d %H:%M:%S"), instruments)
         if len(raw):
-            piece = _aggregate_1m(raw)
+            piece = _aggregate_1m(raw, cfg["section_times"])
             if len(piece):
                 pieces.append(piece)
         cursor = chunk_end + pd.Timedelta(seconds=1)
@@ -279,21 +455,6 @@ def load_bars(datasources, start, end, instruments):
 
 
 # ==== 4. 特征 ====
-
-LEVELS = (1, 2, 3, 4, 5)
-
-
-def feature_names():
-    names = ["ret1", "r2", "r4", "r8", "rday", "gap", "hilo", "clv", "vwapdev", "vwappos"]
-    for i in LEVELS:
-        names += [f"bpx{i}", f"apx{i}", f"bvl{i}", f"avl{i}", f"bno{i}", f"ano{i}"]
-    names += ["imb5", "oimb5", "imb5d", "oimb5d", "spread", "sprddev", "volr", "amtr",
-              "volsr", "logvol", "logamt", "logtr", "avgtradesz", "depth", "cntdepth",
-              "volsd", "relhigh", "rvol"]
-    return names
-
-
-FEATS = feature_names()
 
 
 def _prev_mean(g, col, w):
@@ -368,15 +529,15 @@ def _compute_features(bars):
     add("volsd", _prev_std(g, "close", 8) / c)
     add("relhigh", c / (g["close"].transform(lambda s: s.shift(1).rolling(8, min_periods=2).max()) + 1e-9))
     add("rvol", b["volume"] / (_prev_mean(g, "volume", 8) ** 2 + 1e-9))
-    return out[["date", "instrument"] + FEATS]
+    return out[["date", "instrument"] + FEATURE_NAMES]
 
 
-def build_features(bars, features=None):
+def build_features(bars, features):
     """唯一的特征实现: 返回 date, instrument 加请求的特征 (float32)。"""
-    names = list(FEATS if features is None else features)
-    unknown = [n for n in names if n not in FEATS]
+    names = list(features)
+    unknown = [n for n in names if n not in FEATURE_NAMES]
     if unknown:
-        raise ValueError(f"未知特征 {', '.join(unknown)}; 可选特征共 {len(FEATS)} 个 (见 FEATS)")
+        raise ValueError(f"未知特征 {', '.join(unknown)}; 可选特征共 {len(FEATURE_NAMES)} 个")
     out = _compute_features(bars)
     return out[["date", "instrument"] + names]
 
@@ -397,9 +558,10 @@ def _ns(ts):
     return pd.Timestamp(ts).to_datetime64().astype("datetime64[ns]")
 
 
-def _bar_source(datasources, start, end, log):
+def _bar_source(datasources, start, end, cfg, log):
     """选定 bar 源, 并用一次 DISTINCT 查询得到全部 bar 时点。"""
-    t30 = resolve_table(datasources, "bar30m")
+    keys = cfg["datasources"]
+    t30 = resolve_table(datasources, keys["bar30m"])
     if t30:
         try:
             frame = dai.query(f"SELECT DISTINCT date FROM {t30}",
@@ -411,13 +573,15 @@ def _bar_source(datasources, start, end, log):
             if len(stamps):
                 return "30m", np.sort(stamps.unique().to_numpy().astype("datetime64[ns]"))
             log(f"[warn] 30 分钟表 {t30} 在区间内为空, 改用 1 分钟聚合")
-    t1 = resolve_table(datasources, "bar1m", required=True)
+    t1 = resolve_table(datasources, keys["bar1m"], required=True)
     try:
         frame = dai.query(f"SELECT DISTINCT date FROM {t1}",
                           filters={"date": [start, end]}).df()
     except Exception as exc:  # noqa: BLE001
         raise ValueError(f"查询 1 分钟表 {t1} 失败: {exc!r}") from exc
-    return "1m", _section_ends(frame["date"]) if len(frame) else np.array([], dtype="datetime64[ns]")
+    ends = _section_ends(frame["date"], cfg["section_times"]) if len(frame) else \
+        np.array([], dtype="datetime64[ns]")
+    return "1m", ends
 
 
 def build_tensor(datasources, sections, instruments, cfg, log=print):
@@ -425,16 +589,17 @@ def build_tensor(datasources, sections, instruments, cfg, log=print):
 
     按日历年分块加载 (每块带 buffer_days 回看), 写入一次性分配的内存张量,
     只对当年写入的行做横截面标准化。不使用 memmap, 也不留模块级状态。
+    特征清单、截面时刻和 buffer_days 全部来自 cfg。
     """
-    feats = list(cfg.get("features") or FEATS)
-    buffer_days = int(cfg.get("buffer_days", 20))
+    feats = list(cfg["features"])
+    buffer_days = int(cfg["buffer_days"])
     insts = [str(x) for x in instruments]
     sec_dates = pd.to_datetime(pd.Series(sections["date"]).reset_index(drop=True))
     query_start = sec_dates.min() - pd.Timedelta(days=buffer_days)
     query_end = sec_dates.max()
     source, times = _bar_source(datasources,
                                 query_start.strftime("%Y-%m-%d %H:%M:%S"),
-                                query_end.strftime("%Y-%m-%d %H:%M:%S"), log)
+                                query_end.strftime("%Y-%m-%d %H:%M:%S"), cfg, log)
     log(f"bar 源 {source} times {len(times)} instruments {len(insts)} "
         f"区间 {query_start}~{query_end}")
     X = np.full((len(times), len(insts), len(feats)), np.nan, dtype=np.float32)
@@ -449,7 +614,7 @@ def build_tensor(datasources, sections, instruments, cfg, log=print):
         load_start = core_start - pd.Timedelta(days=buffer_days)
         bars, _ = load_bars(datasources,
                             load_start.strftime("%Y-%m-%d %H:%M:%S"),
-                            core_end.strftime("%Y-%m-%d %H:%M:%S"), insts)
+                            core_end.strftime("%Y-%m-%d %H:%M:%S"), insts, cfg)
         feat = build_features(bars, feats)
         del bars
         inside = (feat["date"] >= core_start) & (feat["date"] <= core_end)
@@ -507,13 +672,9 @@ def peak_rss_gib():
 
 # ==== 5. 模型 ====
 
-# ticket 7 会把下面这些默认值搬进 config.json; 在此之前先保持原样。
-SEQ_LEN = 8
-
 
 class SeqModel(nn.Module):
-    def __init__(self, n_feat=len(FEATS), seq_len=SEQ_LEN, d_model=64,
-                 nhead=4, nlayers=2, dropout=0.2):
+    def __init__(self, n_feat, seq_len, d_model, nhead, nlayers, dropout):
         super().__init__()
         self.cfg = dict(n_feat=n_feat, seq_len=seq_len, d_model=d_model,
                         nhead=nhead, nlayers=nlayers, dropout=dropout)
@@ -537,13 +698,9 @@ class SeqModel(nn.Module):
 
 # ==== 6. checkpoint 读写 ====
 
-# ticket 7 会在这里加 config 快照和 config_hash 校验; 本 ticket 保持现有 payload。
 
-
-def save_weights(models, path, extra=None):
-    """把集成里每个模型的 state_dict 存成 JSON 文本。"""
-    payload = {"models": [], "feats": FEATS, "seq_len": SEQ_LEN,
-               "section_times": list(SECTION_TIMES), "extra": extra or {}}
+def _encode_models(models):
+    encoded = []
     for m in models:
         sd = {}
         for k, v in m.state_dict().items():
@@ -551,22 +708,38 @@ def save_weights(models, path, extra=None):
             sd[k] = {"dtype": str(t.dtype).replace("torch.", ""),
                      "shape": list(t.shape),
                      "data": np.round(t.reshape(-1).numpy(), 6).tolist()}
-        payload["models"].append({"cfg": m.cfg, "state_dict": sd})
+        encoded.append({"cfg": m.cfg, "state_dict": sd})
+    return encoded
+
+
+def save_checkpoint(models, path, config, metrics):
+    """训练产物: 全部权重 + 训练时那份 config 快照 + 快照的 sha256。"""
+    payload = {
+        "features": list(config["features"]),
+        "seq_len": int(config["seq_len"]),
+        "section_times": list(config["section_times"]),
+        "config": config,
+        "config_hash": config_hash(config),
+        "models": _encode_models(models),
+        "metrics": dict(metrics or {}),
+    }
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(payload, fh, ensure_ascii=False)
     return path
 
 
-def load_weights(path, map_location="cpu"):
+def load_checkpoint(path, config):
+    """校验 checkpoint 与 config 后重建集成模型; 不兼容旧格式。"""
     with open(path, "r", encoding="utf-8") as fh:
         payload = json.load(fh)
+    validate_checkpoint(payload, config, path)
     models = []
     for item in payload["models"]:
         m = SeqModel(**item["cfg"])
         sd = {}
         for k, meta in item["state_dict"].items():
             t = torch.tensor(meta["data"], dtype=getattr(torch, meta["dtype"]))
-            sd[k] = t.reshape(meta["shape"]).to(map_location)
+            sd[k] = t.reshape(meta["shape"])
         m.load_state_dict(sd)
         m.eval()
         models.append(m)
@@ -700,8 +873,8 @@ def fit_ensemble(accessor, targets, config, log=print):
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     seq_len = int(config["seq_len"])
     ksec = int(config["ksec"])
-    n_feat = int(config.get("n_feat") or len(config.get("features") or FEATS))
-    wdecay = float(config.get("weight_decay", 1e-4))
+    n_feat = len(config["features"])
+    wdecay = float(config["weight_decay"])
 
     y = np.asarray(targets["y"], dtype=np.float32)
     sections = np.asarray(targets["sections"])
@@ -791,15 +964,17 @@ def fit_ensemble(accessor, targets, config, log=print):
 
 
 def main(datasources, start_date, end_date):
-    """加载提交的 checkpoint, 在注入的区间上推理出因子。"""
-    # 延迟导入: e2e_pipeline 在模块级 import 本模块的指标, 这里反向 import 会成环。
-    from e2e_pipeline import MODEL_PATH, predict_factor
+    """加载随包的 MODEL_PATH, 用 TRAIN_CONFIG 校验后只在注入区间上推理。"""
+    # 延迟导入: e2e_pipeline 在模块级 import 本模块, ticket 8 会把推理搬进来。
+    from e2e_pipeline import predict_factor
 
-    return predict_factor(datasources, start_date, end_date, MODEL_PATH)
+    return predict_factor(datasources, start_date, end_date, MODEL_PATH,
+                          config=TRAIN_CONFIG)
 
 
-def train_and_save(*args, **kwargs):
+def train_and_save(datasources, config_path=None, checkpoint_path=None, log=print):
     """过渡 shim: ticket 8 之前转发到 e2e_pipeline 的训练入口。"""
     from e2e_pipeline import train_and_save as legacy_train_and_save
 
-    return legacy_train_and_save(*args, **kwargs)
+    return legacy_train_and_save(datasources, config_path=config_path,
+                                 checkpoint_path=checkpoint_path, log=log)

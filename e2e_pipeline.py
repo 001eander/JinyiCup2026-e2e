@@ -1,18 +1,16 @@
 """过渡入口: 训练驱动与推理打分。
 
-模型、checkpoint 读写、指标和训练循环都在 submission_main; 这里只做配置组装、
-数据准备和 checkpoint 落盘, 不再包含任何训练循环或损失代码。ticket 7 会用
-config.json 取代 HP, ticket 8 会删除本模块并把 predict_factor 搬进 submission_main。
+模型、checkpoint 读写、指标和训练循环都在 submission_main; 这里只做配置读取、
+数据准备和 checkpoint 落盘, 不再包含任何训练循环、损失代码或超参默认值。
+ticket 8 会删除本模块并把 predict_factor 搬进 submission_main。
 
 提交约束
 --------
 - `main(datasources, start_date, end_date)` 只做推理, 权重来自随包提交的 JSON。
 - 私榜阶段平台用 `train_and_save(datasources)` 在隔离环境从零重训, 因此这里所有
-  随机性都由种子固定, 训练不依赖外部网络或本地中间文件。
+  随机性都由 config 里的种子固定, 训练不依赖外部网络或本地中间文件。
 - 只使用计算时点及此前可获得的信息; 训练/验证的时间区间互不重叠。
 """
-
-import os
 
 import dai
 import numpy as np
@@ -20,32 +18,24 @@ import pandas as pd
 import torch
 
 from submission_main import (
-    FEATS, SECTION_TIMES, build_tensor, fit_ensemble, load_weights, make_targets,
-    peak_rss_gib, rank_average, resolve_table, save_weights, section_frame,
+    MODEL_PATH, TRAIN_CONFIG, build_tensor, fit_ensemble, load_checkpoint,
+    load_config, make_targets, peak_rss_gib, rank_average, resolve_table,
+    save_checkpoint, section_frame,
 )
 
-HP = dict(seq_len=8, d_model=64, nhead=4, nlayers=2, dropout=0.2, w_mse=1.0,
-          w_to=0.3, epochs=8, steps=400, ksec=8, lr=1e-3, seeds=(0, 1, 2),
-          train_start="2020-01-01 00:00:00", train_end="2024-12-31 23:59:59",
-          buffer_days=20, section_times=list(SECTION_TIMES), features=list(FEATS))
 
-MODEL_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "transformer_model.json")
-
-
-def train_and_save(datasources, model_path=None, hp=None, val_start="2022-01-01",
-                   val_end="2022-03-01", log=print):
-    """读配置、准备数据、调 fit_ensemble、写权重。训练循环只有 fit_ensemble 一份。"""
-    cfg = dict(HP)
-    cfg.update(hp or {})
-    model_path = model_path or MODEL_PATH
+def train_and_save(datasources, config_path=None, checkpoint_path=None, log=print):
+    """读 config、准备数据、调 fit_ensemble、写 checkpoint。训练循环只有一份。"""
+    cfg = TRAIN_CONFIG if config_path is None else load_config(config_path)
+    checkpoint_path = MODEL_PATH if checkpoint_path is None else checkpoint_path
     sd, ed = cfg["train_start"], cfg["train_end"]
-    data_end = cfg.get("data_end") or max(pd.Timestamp(ed), pd.Timestamp(val_end)).strftime(
-        "%Y-%m-%d %H:%M:%S")
+    val_start, val_end = cfg["val_start"], cfg["val_end"]
+    data_end = max(pd.Timestamp(ed), pd.Timestamp(val_end)).strftime("%Y-%m-%d %H:%M:%S")
     insts = sorted(section_frame(datasources, sd, data_end)["instrument"].unique().tolist())
     sec = (section_frame(datasources, sd, data_end, insts)
            .drop_duplicates("date").reset_index(drop=True))
     X, _times, sec_tidx = build_tensor(datasources, sec, insts, cfg, log=log)
-    vwap_table = resolve_table(datasources, "vwap", required=True)
+    vwap_table = resolve_table(datasources, cfg["datasources"]["vwap"], required=True)
     lb = dai.query(f"SELECT date, instrument, vwap_return FROM {vwap_table}",
                    filters={"date": [sd, data_end], "instrument": insts}).df()
     Y = make_targets(lb, sec, insts)
@@ -66,33 +56,29 @@ def train_and_save(datasources, model_path=None, hp=None, val_start="2022-01-01"
                "train": tr, "val": va, "train_sub": tr_sub}
     models, metrics = fit_ensemble(accessor, targets, cfg, log=log)
 
-    # source 由 build_tensor 只记日志; 写进 checkpoint 是 ticket 7 的事。
-    save_weights(models, model_path, extra={
-        "hp": {k: (list(v) if isinstance(v, tuple) else v) for k, v in cfg.items()},
-        "metrics": metrics,
-        "val_ic_ir": metrics["val_ir"],
-        "val_turnover": metrics["turnover"]})
+    # checkpoint 带训练时那份完整 config 快照和 sha256, 加载时逐项比对。
+    save_checkpoint(models, checkpoint_path, cfg, metrics)
     rss = peak_rss_gib()
-    log(f"模型已保存 {model_path}" + (f", 峰值 RSS {rss:.2f} GiB" if rss == rss
-                                       else ", 峰值 RSS 不可用 (非 Linux)"))
-    return model_path
+    log(f"模型已保存 {checkpoint_path}" + (f", 峰值 RSS {rss:.2f} GiB" if rss == rss
+                                            else ", 峰值 RSS 不可用 (非 Linux)"))
+    return checkpoint_path
 
 
-def predict_factor(datasources, start_date, end_date, model_path, hp=None, log=print):
+def predict_factor(datasources, start_date, end_date, checkpoint_path=MODEL_PATH,
+                   config=None, log=print):
     """推理: 返回 ['date','instrument','factor'], 已与比赛股票池对齐。
 
-    与 fit_ensemble 同一个集成口径: 每个模型在每个 section 内做百分位 rank,
-    再对 rank 取平均。
+    checkpoint 加载时校验 features/seq_len/section_times/config_hash; 集成口径
+    与训练相同: 每个模型在每个 section 内做百分位 rank, 再对 rank 取平均。
     """
-    cfg = dict(HP)
-    cfg.update(hp or {})
+    cfg = TRAIN_CONFIG if config is None else config
+    models, payload = load_checkpoint(checkpoint_path, cfg)
     pool = section_frame(datasources, start_date, end_date)
     insts = sorted(pool["instrument"].unique().tolist())
     pool = section_frame(datasources, start_date, end_date, insts)
     sec = pool.drop_duplicates("date").reset_index(drop=True)
     X, _times, sec_tidx = build_tensor(datasources, sec, insts, cfg, log=log)
-    models, payload = load_weights(model_path)
-    L = payload.get("seq_len", cfg["seq_len"])
+    L = int(payload["seq_len"])
     dates = pd.to_datetime(sec["date"])
     uniq = pd.Index(dates.unique())
     sec_bar = sec_tidx

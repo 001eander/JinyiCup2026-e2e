@@ -1,12 +1,15 @@
-"""本地开发: 训练 checkpoint, 再在验证区间推理并写出因子 CSV。
+"""本地开发: 按 config 训练 checkpoint, 再在验证区间推理并写出因子 CSV。
 
 只用于开发容器, 不随提交包上传。数据源在这里写死是为了让开发容器能直接跑;
 提交包内的数据源始终由平台注入的 `datasources` 提供。
 
+超参只来自 config.json (或用 --config 指向的另一份), 这里没有任何超参开关。
+
 用法:
-  python scripts/train_dev.py --train-end "2021-12-31 23:59:59" \
+  python scripts/train_dev.py
+  python scripts/train_dev.py --config config.dev.json \
+      --checkpoint artifacts/dev_model.json \
       --val-start 2022-01-01 --val-end 2022-03-01
-ticket 7 会把这里的区间参数换成 --config / --checkpoint。
 """
 
 import argparse
@@ -27,22 +30,29 @@ DEV_DATASOURCES = {
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="开发用训练 + 验证区间因子输出")
-    parser.add_argument("--train-end", default=None, help="覆盖训练结束时间")
-    parser.add_argument("--val-start", default="2022-01-01")
-    parser.add_argument("--val-end", default="2022-03-01")
+    parser.add_argument("--config", default=None,
+                        help="config.json 路径; 省略时用模块同目录的 config.json")
+    parser.add_argument("--checkpoint", default=None,
+                        help="checkpoint 路径; 省略时写 submission_main.MODEL_PATH")
     parser.add_argument("--factor-csv", default=os.path.join(REPO, "artifacts", "factor_val.csv"))
+    parser.add_argument("--val-start", default=None, help="覆盖 config 的 val_start")
+    parser.add_argument("--val-end", default=None, help="覆盖 config 的 val_end")
     args = parser.parse_args(argv)
 
     import submission_main as sm
 
-    hp = {}
-    if args.train_end:
-        hp["train_end"] = args.train_end
-    # 权重写到 submission_main.MODEL_PATH, 后面的 main() 直接读同一个文件
-    sm.train_and_save(DEV_DATASOURCES, hp=hp or None,
-                      val_start=args.val_start, val_end=args.val_end)
+    cfg = sm.load_config(args.config)
+    val_start = args.val_start or cfg["val_start"]
+    val_end = args.val_end or cfg["val_end"]
+    checkpoint = args.checkpoint or sm.MODEL_PATH
 
-    factor = sm.main(DEV_DATASOURCES, args.val_start, args.val_end)
+    sm.train_and_save(DEV_DATASOURCES, config_path=args.config,
+                      checkpoint_path=checkpoint)
+
+    from e2e_pipeline import predict_factor
+
+    factor = predict_factor(DEV_DATASOURCES, val_start, val_end,
+                            checkpoint_path=checkpoint, config=cfg)
     out_dir = os.path.dirname(os.path.abspath(args.factor_csv))
     os.makedirs(out_dir, exist_ok=True)
     factor.to_csv(args.factor_csv, index=False)
