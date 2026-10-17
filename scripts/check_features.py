@@ -47,13 +47,10 @@ print("matched timestamps", len(rows), flush=True)
 diffs = []
 for i in rows:
     ts = times_c[i]
-    j = np.searchsorted(np.array(sec2["date"].unique()), ts)
+    j = int(np.searchsorted(np.array(sec2["date"].unique()), ts))
     blk_c = np.asarray(Xc[i], dtype=np.float32)
     blk_n = X[j].astype(np.float32)
-    m = np.isfinite(blk_c).all(0) & np.isfinite(blk_n).all(0)
-    if m.sum() == 0:
-        continue
-    diffs.append(np.nanmean(np.abs(blk_c[m] - blk_n[m])))
+    diffs.append(np.nanmean(np.abs(blk_c - blk_n)))
 diffs = np.array(diffs)
 print("meanAbsDiff over timestamps: mean=%.6f p50=%.6f p95=%.6f max=%.6f" % (
     diffs.mean(), np.percentile(diffs, 50), np.percentile(diffs, 95), diffs.max()), flush=True)
@@ -61,7 +58,6 @@ print("meanAbsDiff over timestamps: mean=%.6f p50=%.6f p95=%.6f max=%.6f" % (
 # 逐特征差异 (取第一个匹配时点)
 blk_c = np.asarray(Xc[rows[0]], dtype=np.float32)
 blk_n = X[0].astype(np.float32)
-m = np.isfinite(blk_c).all(0) & np.isfinite(blk_n).all(0)
-per = np.abs(blk_c[m] - blk_n[m]).mean(0)
+per = np.nanmean(np.abs(blk_c - blk_n), axis=0)
 order = np.argsort(-per)
 print("worst features:", [(FEATS[k], round(float(per[k]), 6)) for k in order[:8]], flush=True)
