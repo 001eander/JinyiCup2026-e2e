@@ -14,7 +14,7 @@
 
 ## Consequences
 
-模块约 800 行，可读性只能靠文件内分段和公开 interface 维持，改动时要靠 GLOSSARY 和 ADR 对齐词汇。换来的是提交清单只有四项，勾选不会漏。
+模块约 1100 行，可读性只能靠文件内分段和公开 interface 维持，改动时要靠 GLOSSARY 和 ADR 对齐词汇。换来的是提交清单只有四项，勾选不会漏。
 
 ## Status
 

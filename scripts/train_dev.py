@@ -5,6 +5,7 @@
 从不调用这里的训练入口 (ADR-0005)。
 
 超参只来自 config.json (或用 --config 指向的另一份), 这里没有任何超参开关。
+--config 必须与 checkpoint 的 config 快照一致, 否则 main / predict_factor 会拒绝加载。
 
 用法:
   python scripts/train_dev.py
