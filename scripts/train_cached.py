@@ -13,10 +13,16 @@ import numpy as np
 import pandas as pd
 import torch
 
-sys.path.insert(0, "/home/aiuser/work/jinyi-cup")
+import os  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from e2e_model import SEQ_LEN, SeqModel, save_weights  # noqa: E402
 
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ARTIFACTS = os.path.join(REPO, "artifacts")
+
 p = argparse.ArgumentParser()
+p.add_argument("--tensor_dir", type=str, default=os.path.join(ARTIFACTS, "ds"))
 p.add_argument("--L", type=int, default=SEQ_LEN)
 p.add_argument("--d", type=int, default=64)
 p.add_argument("--layers", type=int, default=2)
@@ -28,19 +34,19 @@ p.add_argument("--steps", type=int, default=400)
 p.add_argument("--ksec", type=int, default=8)
 p.add_argument("--lr", type=float, default=1e-3)
 p.add_argument("--seeds", type=str, default="0,1,2")
-p.add_argument("--out", type=str, default="/tmp/transformer_model.json")
-p.add_argument("--factor_csv", type=str, default="/tmp/factor_final.csv")
+p.add_argument("--out", type=str, default=os.path.join(REPO, "transformer_model.json"))
+p.add_argument("--factor_csv", type=str, default=os.path.join(ARTIFACTS, "factor_val.csv"))
 p.add_argument("--val_start", type=str, default="2022-01-01")
 p.add_argument("--val_end", type=str, default="2022-03-01")
 a = p.parse_args()
 seeds = [int(s) for s in a.seeds.split(",")]
 print("config", vars(a), flush=True)
 
-X = np.load("/tmp/ds/X.npy", mmap_mode="r")
-Y = np.load("/tmp/ds/Y.npy")
-times = np.load("/tmp/ds/times.npy")
-insts = np.load("/tmp/ds/insts.npy")
-sec_t = pd.to_datetime(np.load("/tmp/ds/sec_times.npy"))
+X = np.load(os.path.join(a.tensor_dir, "X.npy"), mmap_mode="r")
+Y = np.load(os.path.join(a.tensor_dir, "Y.npy"))
+times = np.load(os.path.join(a.tensor_dir, "times.npy"))
+insts = np.load(os.path.join(a.tensor_dir, "insts.npy"))
+sec_t = pd.to_datetime(np.load(os.path.join(a.tensor_dir, "sec_times.npy")))
 sec_tidx = np.searchsorted(times, np.array(sec_t), side="right") - 1
 T, N, F = X.shape
 print("X", X.shape, flush=True)

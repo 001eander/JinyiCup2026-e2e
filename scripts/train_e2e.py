@@ -23,8 +23,11 @@ from e2e_model import SEQ_LEN, SeqModel, save_weights  # noqa: E402
 from e2e_pipeline import (DEFAULTS, build_tensor, load_bars, make_targets,  # noqa: E402
                           section_frame, _ranks, _table)
 
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ARTIFACTS = os.path.join(REPO, "artifacts")
+
 p = argparse.ArgumentParser()
-p.add_argument("--tensor_dir", default="/tmp/ds2")
+p.add_argument("--tensor_dir", default=os.path.join(ARTIFACTS, "tensor"))
 p.add_argument("--data_start", default="2020-01-01 00:00:00")
 p.add_argument("--data_end", default="2022-12-31 23:59:59")
 p.add_argument("--train_end", default="2021-12-31 23:59:59")
@@ -42,8 +45,8 @@ p.add_argument("--steps", type=int, default=400)
 p.add_argument("--ksec", type=int, default=8)
 p.add_argument("--lr", type=float, default=1e-3)
 p.add_argument("--seeds", default="0,1,2")
-p.add_argument("--out", default="/tmp/transformer_model.json")
-p.add_argument("--factor_csv", default="/tmp/factor_e2e.csv")
+p.add_argument("--out", default=os.path.join(REPO, "transformer_model.json"))
+p.add_argument("--factor_csv", default=os.path.join(ARTIFACTS, "factor_val.csv"))
 p.add_argument("--rebuild", action="store_true")
 a = p.parse_args()
 seeds = [int(s) for s in a.seeds.split(",")]

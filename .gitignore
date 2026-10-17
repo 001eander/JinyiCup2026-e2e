@@ -220,3 +220,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# 本地中间产物 (张量 / 因子 CSV)
+artifacts/
