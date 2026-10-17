@@ -1,0 +1,85 @@
+"""训练循环契约: fit_ensemble 是唯一实现, 训练入口不再自带循环。
+
+没有真实 numpy/pandas/torch 的解释器跳过数值用例; 源码检查用例在桩环境里也跑。
+运行: python -m unittest discover -s tests -v
+"""
+
+import inspect
+import math
+import os
+import sys
+import unittest
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
+
+from tests import stubs  # noqa: E402,F401  (先装桩, 再导入被测模块)
+
+import numpy as np  # noqa: E402
+
+import submission_main as sm  # noqa: E402
+
+NUMPY_IS_STUB = bool(getattr(np, "__is_stub__", False))
+TORCH_IS_STUB = not hasattr(sm.torch, "manual_seed")
+requires_real = unittest.skipIf(NUMPY_IS_STUB or TORCH_IS_STUB, "需要真实的 numpy/pandas/torch")
+
+SECTIONS, NAMES, N_FEAT, SEQ = 20, 55, 2, 2
+
+
+def _synthetic():
+    """20 个 section x 55 只股票 x 2 个特征, 标签是特征的已知线性组合。"""
+    rng = np.random.default_rng(7)
+    feats = rng.normal(size=(SECTIONS, NAMES, N_FEAT)).astype(np.float32)
+    noise = 0.05 * rng.normal(size=(SECTIONS, NAMES)).astype(np.float32)
+    y = (2.0 * feats[..., 0] + 1.5 * feats[..., 1] + noise).astype(np.float32)
+    sections = np.datetime64("2022-01-04T09:30") + np.arange(SECTIONS) * np.timedelta64(30, "m")
+    return feats, y, sections
+
+
+@requires_real
+class FitEnsembleTest(unittest.TestCase):
+    def test_returns_one_model_and_finite_validation_metrics(self):
+        feats, y, sections = _synthetic()
+        calls = []
+
+        def accessor(i):
+            calls.append(int(i))
+            i = int(i)
+            lo = max(0, i - SEQ + 1)
+            window = np.zeros((SEQ, NAMES, N_FEAT), dtype=np.float32)
+            chunk = feats[lo:i + 1]
+            window[SEQ - len(chunk):] = chunk
+            return np.ascontiguousarray(window)
+
+        targets = {"y": y, "sections": sections,
+                   "train": np.arange(SEQ - 1, 16), "val": np.arange(16, SECTIONS),
+                   "train_sub": np.arange(SEQ - 1, 16)}
+        cfg = {"seq_len": SEQ, "d_model": 8, "nhead": 2, "nlayers": 1, "dropout": 0.0,
+               "w_mse": 1.0, "w_to": 0.3, "epochs": 1, "steps": 2, "ksec": 2,
+               "lr": 1e-3, "seeds": [0], "features": ["f0", "f1"]}
+
+        models, metrics = sm.fit_ensemble(accessor, targets, cfg, log=lambda *a, **k: None)
+
+        self.assertEqual(len(models), 1)
+        self.assertEqual(metrics["n_val_sections"], 4)
+        self.assertTrue(math.isfinite(metrics["val_ic"]))
+        self.assertTrue(math.isfinite(metrics["val_ir"]))
+        for key in ("val_ic", "val_ir", "turnover", "n_val_sections"):
+            self.assertIn(key, metrics)
+        self.assertTrue(calls, "accessor 应该被调用")
+
+
+class TrainAndSaveHasNoLoopTest(unittest.TestCase):
+    def test_train_and_save_delegates_to_fit_ensemble(self):
+        import e2e_pipeline
+
+        src = inspect.getsource(e2e_pipeline.train_and_save)
+        for forbidden in ("for ep", "for epoch", "loss.backward", "AdamW",
+                          "clip_grad_norm_", "CosineAnnealingLR"):
+            self.assertNotIn(forbidden, src)
+        self.assertIn("fit_ensemble", src)
+
+
+if __name__ == "__main__":
+    unittest.main()
