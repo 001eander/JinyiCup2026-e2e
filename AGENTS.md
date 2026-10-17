@@ -2,6 +2,10 @@
 
 ## Agent skills
 
+### BigQuant AIStudio
+
+Operating the cloud IDE container (terminal, file reads, long tasks, submission): see `.agents/skills/bigquant-aistudio/`.
+
 ### Issue tracker
 
 Issues live in GitHub Issues, managed via the `gh` CLI. See `docs/agents/issue-tracker.md`.

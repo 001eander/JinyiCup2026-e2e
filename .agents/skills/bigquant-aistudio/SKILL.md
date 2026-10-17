@@ -1,0 +1,121 @@
+---
+name: bigquant-aistudio
+description: 在 BigQuant AIStudio(VS Code Web 云工作空间)里编程式操作容器:读文件、执行命令、跑长任务、监控工作空间加载、提交比赛代码。当任务涉及 BigQuant、AIStudio、进益资本杯、aistudio 加载页、dai.query 数据查询、bigmodule / jyc_eval 因子评估,或需要驱动浏览器里的云端 IDE 终端时使用。
+---
+
+# BigQuant AIStudio 操作手册
+
+AIStudio 是 VS Code Web(包名 `aistudio`,基于 VS Code 1.88)套了一层 openresty 反代。浏览器页面后面是一个真实 Linux 容器,所有操作通过 chrome-devtools 工具在页面上下文里完成。
+
+## 架构速览
+
+- IDE 地址:`https://<tenant>.bigquant.com/aistudio/studios/<studioId>/`,反代到容器 8888 端口
+- 加载页:`/aistudio/landing`,三个步骤(创建工作空间、启动工作空间、连接工作空间)
+- 健康检查:`/aistudio/studios/<studioId>/healthz`,页面每约 3 秒轮询一次
+- 容器实测规格:Rocky Linux 9.8、A100-80GB、Python 3.11.8(pyenv,torch+cu121)、Node 24、tmux、sshd 在 2222。没有 gh 和 uv(uv 可用 `curl -LsSf https://astral.sh/uv/install.sh | sh` 装)
+- 容器能直接 SSH 访问 GitHub,git push/pull 双向可用
+- 内存:cgroup 上限 16GB,另有一个约 2GB 的常驻内存看门狗(见"坑"一节)
+
+## 三条通道
+
+### 通道一:读容器文件(看结果一律走这条)
+
+页面内 fetch `vscode-remote-resource` 可以读容器里任意文件,只支持 GET。比爬 xterm 的 canvas 文本快且准。
+
+```js
+const r = await tools["chrome-devtools"].evaluate_script({
+  pageId: PAGE_ID,
+  function: `async () => {
+    const base = location.pathname.replace(/\\/$/, "");
+    const res = await fetch(base + "/vscode-remote-resource?path=" + encodeURIComponent("/home/aiuser/work/jinyi-cup/artifacts/train.log"));
+    return { status: res.status, text: (await res.text()).slice(-2000) };
+  }`
+});
+return r;
+```
+
+`base` 从 `location.pathname` 取,天然带上当前 studioId,不需要硬编码。
+
+### 通道二:执行命令(两次调用,先贴后回车)
+
+第一步,往 xterm 的输入框派发 paste 事件:
+
+```js
+const cmd = `cd ~/work/jinyi-cup && mkdir -p artifacts && python -u scripts/xxx.py > artifacts/xxx.log 2>&1`;
+const r = await tools["chrome-devtools"].evaluate_script({
+  pageId: PAGE_ID,
+  function: `() => {
+    const ta = document.querySelector('.xterm-helper-textarea');
+    if (!ta) return 'no textarea';
+    ta.focus();
+    const dt = new DataTransfer();
+    dt.setData('text/plain', ${JSON.stringify(cmd)});
+    ta.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    return 'pasted';
+  }`
+});
+return r;
+```
+
+第二步,单独一次调用发回车:
+
+```js
+await tools["chrome-devtools"].press_key({ pageId: PAGE_ID, key: "Enter" });
+return "enter sent";
+```
+
+paste 和 Enter 必须分两次工具调用。紧跟在同一次调用里,回车会被 xterm 吃掉。多行 heredoc 可以一次性贴入。如果终端没开,先 `press_key` 发 `` Control+` ``。
+
+### 通道三:代码同步(git)
+
+本地改代码、跑检查、push;容器里 `git pull --rebase --autostash` 拉下来跑。容器里若有未提交改动(notebook 自动保存很常见),`--autostash` 不能省。往容器写文件只有两条路:终端粘贴(含 heredoc)或 git;`vscode-remote-resource` 只读,`/proxy/<port>/` 被反代拦掉。
+
+## 工作位置:代码和产物放仓库里
+
+在容器里工作时,默认把脚本、权重、中间产物放进 `~/work/jinyi-cup` 这个 git 仓库,不要放 /tmp。/tmp 里的东西对 git 不可见,工作空间重建后丢失,用户在本地也审不到;仓库里的文件随 git 双向同步,本地和容器始终一致。
+
+约定(沿用仓库现状):
+
+- 脚本:`scripts/`,包括一次性的探查脚本(跑完不需要了再删)
+- 大中间产物(张量、因子 CSV、日志):`artifacts/`,已加入 .gitignore
+- 模型权重:仓库根目录 `transformer_model.json`(被 .gitignore 排除,入库需 `git add -f`)
+- 只有真正用完即弃的临时文件才放 /tmp
+
+## 长任务与轮询
+
+长任务脱离终端会话跑,tmux 服务器在 OOM 时会整个死掉,优先用 setsid:
+
+```bash
+setsid nohup sh -c 'python -u scripts/xxx.py > artifacts/xxx.log 2>&1; echo "EXIT=$?" >> artifacts/xxx.log' > /dev/null 2>&1 < /dev/null &
+```
+
+末尾写 `EXIT=` 标记,轮询时靠它区分"跑完了"、"还在跑"、"被杀"(137 = SIGKILL,通常是内存)。
+
+轮询的方式是 `shell` 工具跑 `Start-Sleep -Seconds N`(timeout 设得比 N 略大),醒来后用通道一读日志尾部。这个环境没有自主定时器,每一轮轮询就是一个回合。刚启动的任务立刻去读结果常常读到空文件,先睡几十秒再读。
+
+## 工作空间加载
+
+landing 页卡在"创建工作空间"且计时超过约 15 分钟时,抓控制台和网络确认:`list_console_messages` 里全是 `get workspace status error`、`list_network_requests` 里 healthz 清一色 502,说明容器没起来,页面不会自己恢复。把结论报给用户,让用户决定重启还是继续等,不要无限轮询下去。
+
+## 坑(全部实测踩过)
+
+- **`type_text` 逐键模拟,长命令必丢字符**。终端里出现过 `GITSSHCOMMAND BM SHKC` 这种乱码。给终端送文本一律用 paste 事件。
+- **Enter 与粘贴分两次调用**,理由见通道二。
+- **execute 的代码必须能自行结束**。`await new Promise(() => {})` 会把工具调用永久挂死。等待用 `setTimeout` 包 Promise 或用 shell 的 `Start-Sleep`。
+- **heredoc 结束符别漏**。漏了终端会停在续行提示符,补救办法是单独贴一个结束符再回车。
+- **约 2GB 常驻内存看门狗**:进程 RSS 超了就被 SIGKILL(EXIT=137),没有 traceback,日志只是停止增长。可写 memmap 的脏页计入常驻;只读 mmap 走页缓存,不计。应对措施:特征用 float32、DataFrame 逐列构建、大查询按年分块并加 instrument 过滤、先跑轻量查询再建大张量。诊断顺序:日志停更 -> `ps` 里进程消失 -> `free -m` 内存已释放。
+- **antd 树形复选框每点一次就重渲染**,旧 DOM 引用全部失效。循环里每次重新 `querySelectorAll`。
+- **React 受控 textarea 要用原生 setter 赋值再派发 input 事件**,直接改 `.value` 不生效:
+  ```js
+  const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+  setter.call(ta, text);
+  ta.dispatchEvent(new Event('input', { bubbles: true }));
+  ```
+
+## 提交比赛代码
+
+比赛页(`bigquant.com/square/competition/<id>`)上的"提交代码"按钮打开的对话框,文件是从 AIStudio 工作空间的文件树里勾选(不是本地上传)。流程:点"提交代码" -> 在 ant-tree 里逐个勾选文件(每次重新查 DOM)-> 原生 setter 填描述 -> 点"确定" -> 去"提交记录"确认出现新一笔。私榜阶段平台会用仓库里的 `train_and_save` 从零重训,提交前确认这个入口在平台上能跑通。
+
+## 进益资本杯比赛参考
+
+比赛规则、数据表结构、jyc_eval 的用法与坑、评分细节,见 [references/jinyi-cup-2026.md](references/jinyi-cup-2026.md)。
