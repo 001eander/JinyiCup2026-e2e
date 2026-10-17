@@ -56,8 +56,8 @@ class FitEnsembleTest(unittest.TestCase):
                    "train": np.arange(SEQ - 1, 16), "val": np.arange(16, SECTIONS),
                    "train_sub": np.arange(SEQ - 1, 16)}
         cfg = {"seq_len": SEQ, "d_model": 8, "nhead": 2, "nlayers": 1, "dropout": 0.0,
-               "w_mse": 1.0, "w_to": 0.3, "epochs": 1, "steps": 2, "ksec": 2,
-               "lr": 1e-3, "seeds": [0], "features": ["f0", "f1"]}
+               "weight_decay": 1e-4, "w_mse": 1.0, "w_to": 0.3, "epochs": 1,
+               "steps": 2, "ksec": 2, "lr": 1e-3, "seeds": [0], "features": ["f0", "f1"]}
 
         models, metrics = sm.fit_ensemble(accessor, targets, cfg, log=lambda *a, **k: None)
 
