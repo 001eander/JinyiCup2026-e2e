@@ -6,11 +6,11 @@
 
 ## Decision
 
-特征、模型、指标、训练、推理全部放进一个 Python 模块 `submission_main.py`，配上提交 Notebook `e2e_predict.ipynb`、checkpoint `transformer_model.json` 和 `config.json`，并删掉 `requirements.txt`。
+特征、模型、指标、训练、推理全部放进一个 Python 模块 `submission_main.py`，配上提交 Notebook `e2e_predict.ipynb`、checkpoint `transformer_model.json` 和 `config.json`，并删掉当时那份依赖清单文件。
 
 ## Considered Options
 
-按职责拆成 bars、metrics、fit 三个模块。代码更好导航，但提交清单从四项变成六项，而漏勾已经出过一次问题（`instrument_map.json`）。
+按职责拆成 bars、metrics、fit 三个模块。代码更好导航，但提交清单从四项变成六项，而漏勾已经出过一次问题（当时漏的是股票代码映射文件）。
 
 ## Consequences
 

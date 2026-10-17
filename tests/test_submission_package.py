@@ -6,7 +6,6 @@ submission_main。
 """
 
 import ast
-import importlib.util
 import inspect
 import json
 import os
@@ -22,24 +21,33 @@ from tests import stubs  # noqa: E402,F401  (先装桩, 再导入被测模块)
 import submission_main as sm  # noqa: E402
 
 NOTEBOOK = os.path.join(REPO, "e2e_predict.ipynb")
+SCRIPTS = os.path.join(REPO, "scripts")
+DOCS = [
+    os.path.join(REPO, ".agents", "skills", "bigquant-aistudio", "SKILL.md"),
+    os.path.join(REPO, ".agents", "skills", "bigquant-aistudio", "references",
+                 "jinyi-cup-2026.md"),
+]
 PUBLIC = ["main", "train_and_save", "MODEL_PATH", "TRAIN_CONFIG"]
-LEGACY_MODULES = ("e2e_pipeline", "e2e_model")
+ROOT_MODULES = {"submission_main.py"}
+DEV_SCRIPTS = {"train_dev.py"}
+NOTEBOOK_IMPORTS = {"os", "submission_main", "bigmodule"}
 
 
 class ModuleShapeTest(unittest.TestCase):
     def test_public_interface_is_exactly_four_names(self):
         self.assertEqual(sm.__all__, PUBLIC)
 
-    def test_legacy_modules_do_not_exist(self):
-        for name in LEGACY_MODULES:
-            with self.subTest(module=name):
-                self.assertFalse(os.path.exists(os.path.join(REPO, name + ".py")))
-                self.assertIsNone(importlib.util.find_spec(name))
+    def test_repo_root_holds_only_the_submission_module(self):
+        found = {name for name in os.listdir(REPO) if name.endswith(".py")}
+        self.assertEqual(found, ROOT_MODULES)
 
-    def test_module_is_self_contained(self):
+    def test_scripts_hold_only_the_dev_driver(self):
+        found = {name for name in os.listdir(SCRIPTS) if name.endswith(".py")}
+        self.assertEqual(found, DEV_SCRIPTS)
+
+    def test_module_takes_data_only_from_datasources(self):
         src = inspect.getsource(sm)
-        for forbidden in LEGACY_MODULES + ("JYC_", "instrument_map",
-                                           "_prepare_e2e", "memmap"):
+        for forbidden in ("os.environ", "JYC_"):
             with self.subTest(token=forbidden):
                 self.assertNotIn(forbidden, src)
 
@@ -48,6 +56,33 @@ class ModuleShapeTest(unittest.TestCase):
         for forbidden in ("fit_ensemble", "train_and_save"):
             with self.subTest(token=forbidden):
                 self.assertNotIn(forbidden, src)
+
+
+class RetrainingPremiseTest(unittest.TestCase):
+    """平台加载 checkpoint 只做推理; 训练入口只为复现和合规检查存在 (ADR-0005)。"""
+
+    def test_module_docstring_states_the_premise(self):
+        doc = sm.__doc__ or ""
+        for token in ("从不重训", "train_and_save", "复现"):
+            with self.subTest(token=token):
+                self.assertIn(token, doc)
+
+    def test_train_and_save_docstring_states_the_premise(self):
+        doc = sm.train_and_save.__doc__ or ""
+        for token in ("从不", "复现"):
+            with self.subTest(token=token):
+                self.assertIn(token, doc)
+
+    def test_skill_docs_do_not_claim_platform_retraining(self):
+        for path in DOCS:
+            with self.subTest(doc=os.path.basename(path)):
+                with open(path, "r", encoding="utf-8") as fh:
+                    text = fh.read()
+                self.assertNotIn("从零重训", text)
+                self.assertIn("从不重训", text)
+                for name in ("submission_main.py", "e2e_predict.ipynb",
+                             "transformer_model.json", "config.json"):
+                    self.assertIn(name, text)
 
 
 class NotebookPackageTest(unittest.TestCase):
@@ -67,8 +102,14 @@ class NotebookPackageTest(unittest.TestCase):
                    if isinstance(node, ast.ImportFrom) and node.module == "submission_main"]
         self.assertEqual(len(imports), 1, "Notebook 只应有一处 submission_main 导入")
         self.assertEqual(sorted(alias.name for alias in imports[0].names), sorted(PUBLIC))
-        for legacy in LEGACY_MODULES + ("transformer_train",):
-            self.assertNotIn(legacy, code)
+
+        modules = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                modules.update(alias.name.split(".")[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                modules.add(node.module.split(".")[0])
+        self.assertEqual(modules, NOTEBOOK_IMPORTS)
 
     def test_notebook_has_checkpoint_branch(self):
         _, code = self._load()

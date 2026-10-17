@@ -1,7 +1,8 @@
-"""本地开发: 按 config 训练 checkpoint, 再在验证区间推理并写出因子 CSV。
+"""唯一的开发脚本: 按 config 训练 checkpoint, 再在验证区间推理并写出因子 CSV。
 
-只用于开发容器, 不随提交包上传。数据源在这里写死是为了让开发容器能直接跑;
-提交包内的数据源始终由平台注入的 `datasources` 提供。
+只在开发容器里跑, 不随提交包上传。数据源在这里写死是为了让开发容器能直接跑;
+提交包内的数据源始终由平台注入的 `datasources`。平台评分加载 checkpoint 后只推理,
+从不调用这里的训练入口 (ADR-0005)。
 
 超参只来自 config.json (或用 --config 指向的另一份), 这里没有任何超参开关。
 
@@ -41,7 +42,7 @@ def main(argv=None):
 
     import submission_main as sm
 
-    cfg = sm.load_config(args.config)
+    cfg = sm.TRAIN_CONFIG if args.config is None else sm.load_config(args.config)
     val_start = args.val_start or cfg["val_start"]
     val_end = args.val_end or cfg["val_end"]
     checkpoint = args.checkpoint or sm.MODEL_PATH

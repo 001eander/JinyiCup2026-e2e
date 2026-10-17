@@ -1,8 +1,10 @@
 """提交入口。
 
-三条约束 (对应 docs/adr/):
+四条约束 (对应 docs/adr/):
 
 - 平台加载随包提交的 checkpoint 后只做推理, 从不重训 (ADR-0005)。
+- 训练入口 `train_and_save` 只为复现和合规检查存在, 不参与评分; 评分只走 `main` 加载的
+  checkpoint (ADR-0005)。
 - 因子列名是 `factor`, 不是规则页写的 `score` (ADR-0004)。
 - 包内 `datasources` 是唯一的行情数据来源, 不回退到任何写死的行情表 (ADR-0002)。
 """
@@ -966,7 +968,11 @@ def fit_ensemble(accessor, targets, config, log=print):
 
 
 def train_and_save(datasources, config_path=None, checkpoint_path=None, log=print):
-    """读 config、准备数据、调 fit_ensemble、写 checkpoint。训练循环只有一份。"""
+    """读 config、准备数据、调 fit_ensemble、写 checkpoint。训练循环只有一份。
+
+    训练只为复现和合规检查存在: 平台评分加载包里的 checkpoint 后只做推理, 从不调用
+    这个入口 (ADR-0005)。改权重请重新跑训练, 不要在推理路径上加训练分支。
+    """
     cfg = TRAIN_CONFIG if config_path is None else load_config(config_path)
     checkpoint_path = MODEL_PATH if checkpoint_path is None else checkpoint_path
     sd, ed = cfg["train_start"], cfg["train_end"]
