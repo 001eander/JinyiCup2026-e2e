@@ -22,6 +22,9 @@ from e2e_model import (
     FEATS, SEQ_LEN, SNAPSHOT_COLS, SECTION_TIMES, SeqModel, build_bar_features,
     cs_normalize_per_time, load_weights, save_weights,
 )
+from submission_main import (
+    cross_section_ranks, cross_section_zscores, section_rank_ic, turnover,
+)
 
 HP = dict(seq_len=SEQ_LEN, d_model=64, nhead=4, nlayers=2, dropout=0.2, w_mse=1.0,
           w_to=0.3, epochs=8, steps=400, ksec=8, lr=1e-3, seeds=(0, 1, 2),
@@ -356,20 +359,6 @@ def make_targets(label, sec, insts):
     return Y
 
 
-def _ranks(Y):
-    Yr = np.full_like(Y, np.nan)
-    Yz = np.full_like(Y, np.nan)
-    for i in range(Y.shape[0]):
-        row = Y[i]
-        ok = np.isfinite(row)
-        if ok.sum() < 50:
-            continue
-        r = row[ok]
-        Yz[i, ok] = (r - r.mean()) / (r.std() + 1e-12)
-        Yr[i, ok] = pd.Series(r).rank(pct=True).to_numpy() - 0.5
-    return Yr, Yz
-
-
 def train_and_save(datasources, model_path=None, hp=None, val_start="2022-01-01",
                    val_end="2022-03-01", log=print):
     """在训练区间上从零训练并保存 JSON 权重。"""
@@ -390,7 +379,8 @@ def train_and_save(datasources, model_path=None, hp=None, val_start="2022-01-01"
     lb = dai.query(f"SELECT date, instrument, vwap_return FROM {vwap_table}",
                    filters={"date": [sd, data_end], "instrument": insts}).df()
     Y = make_targets(lb, sec, insts)
-    Yr, Yz = _ranks(Y)
+    Yr = cross_section_ranks(Y)
+    Yz = cross_section_zscores(Y)
     valid = np.isfinite(sec_tidx) & (sec_tidx >= cfg["seq_len"] - 1)
     tr = np.where(valid & (sec["date"] < val_start))[0]
     va = np.where(valid & (sec["date"] >= val_start) & (sec["date"] <= val_end))[0]
@@ -414,16 +404,9 @@ def train_and_save(datasources, model_path=None, hp=None, val_start="2022-01-01"
                 x, _, _, _ = get(i, 0)
                 preds.append(model(x).cpu().numpy())
         P = np.stack(preds)
-        ics = []
-        for j, i in enumerate(secs):
-            ok = np.isfinite(Yr[i])
-            if ok.sum() < 50:
-                continue
-            p = pd.Series(P[j][ok]).rank().to_numpy()
-            y = pd.Series(Yr[i][ok]).rank().to_numpy()
-            ics.append(np.corrcoef(p, y)[0, 1])
-        ics = np.array(ics)
-        return float(ics.mean()), float(ics.mean() / (ics.std() + 1e-12))
+        secs = np.asarray(secs)
+        ic, ir = section_rank_ic(P, Y[secs], sec["date"].to_numpy()[secs])
+        return ic, ir, turnover(P)
 
     models = []
     for seed in cfg["seeds"]:
@@ -434,7 +417,7 @@ def train_and_save(datasources, model_path=None, hp=None, val_start="2022-01-01"
         opt = torch.optim.AdamW(model.parameters(), lr=cfg["lr"], weight_decay=1e-4)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, cfg["epochs"] * cfg["steps"])
         starts = np.arange(len(tr) - cfg["ksec"])
-        best = (-9, None)
+        best = (-9, None, float("nan"))
         for ep in range(cfg["epochs"]):
             model.train()
             rng = np.random.default_rng(seed * 100 + ep)
@@ -455,17 +438,19 @@ def train_and_save(datasources, model_path=None, hp=None, val_start="2022-01-01"
                 opt.zero_grad(); loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step(); sched.step()
-            ic, ir = evaluate(model, va)
-            tric, _ = evaluate(model, tr_sub)
-            log(f"seed {seed} epoch {ep + 1} trainIC {tric:.4f} valIC {ic:.4f} valIR {ir:.3f}")
+            ic, ir, to = evaluate(model, va)
+            tric, _, _ = evaluate(model, tr_sub)
+            log(f"seed {seed} epoch {ep + 1} trainIC {tric:.4f} valIC {ic:.4f} "
+                f"valIR {ir:.3f} turnover {to:.4f}")
             if ir > best[0]:
-                best = (ir, {k: v.detach().cpu().clone() for k, v in model.state_dict().items()})
+                best = (ir, {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}, to)
         model.load_state_dict(best[1])
         models.append(model)
     save_weights(models, model_path, extra={"hp": {k: (list(v) if isinstance(v, tuple) else v)
                                                    for k, v in cfg.items()},
                                             "source": src,
-                                            "val_ic_ir": best[0]})
+                                            "val_ic_ir": best[0],
+                                            "val_turnover": best[2]})
     log(f"模型已保存 {model_path}")
     return model_path
 

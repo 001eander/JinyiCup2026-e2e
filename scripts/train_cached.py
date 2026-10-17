@@ -17,6 +17,7 @@ import os  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from e2e_model import SEQ_LEN, SeqModel, save_weights  # noqa: E402
+from submission_main import cross_section_ranks, cross_section_zscores, section_rank_ic  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ARTIFACTS = os.path.join(REPO, "artifacts")
@@ -57,16 +58,8 @@ va = np.where(valid & (sec_t >= a.val_start) & (sec_t <= a.val_end))[0]
 tr_sub = tr[np.linspace(0, len(tr) - 1, 40).astype(int)]
 print("train", len(tr), "valid", len(va), flush=True)
 
-Yr = np.full_like(Y, np.nan)
-Yz = np.full_like(Y, np.nan)
-for i in range(Y.shape[0]):
-    row = Y[i]
-    ok = np.isfinite(row)
-    if ok.sum() < 50:
-        continue
-    r = row[ok]
-    Yz[i, ok] = (r - r.mean()) / (r.std() + 1e-12)
-    Yr[i, ok] = pd.Series(r).rank(pct=True).to_numpy() - 0.5
+Yr = cross_section_ranks(Y)
+Yz = cross_section_zscores(Y)
 
 dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -87,16 +80,8 @@ def evaluate(model, secs):
             x, _, _, _ = tensors(i)
             preds.append(model(x).cpu().numpy())
     P = np.stack(preds)
-    ics = []
-    for j, i in enumerate(secs):
-        ok = np.isfinite(Yr[i])
-        if ok.sum() < 50:
-            continue
-        pp = pd.Series(P[j][ok]).rank().to_numpy()
-        yy = pd.Series(Yr[i][ok]).rank().to_numpy()
-        ics.append(np.corrcoef(pp, yy)[0, 1])
-    ics = np.array(ics)
-    return float(ics.mean()), float(ics.mean() / (ics.std() + 1e-12)), P
+    ic, ir = section_rank_ic(P, Y[secs], sec_t[secs])
+    return ic, ir, P
 
 
 models = []
@@ -146,17 +131,10 @@ for m in models:
     _, _, Pm = evaluate(m, va)
     mats.append(pd.DataFrame(Pm).rank(pct=True).to_numpy())
 Pens = np.mean(mats, axis=0)
-ics = []
-for j, i in enumerate(va):
-    ok = np.isfinite(Yr[i])
-    pp = pd.Series(Pens[j][ok]).rank().to_numpy()
-    yy = pd.Series(Yr[i][ok]).rank().to_numpy()
-    ics.append(np.corrcoef(pp, yy)[0, 1])
-ics = np.array(ics)
-print("ENSEMBLE valIC %.4f valIR %.3f n=%d" % (ics.mean(), ics.mean() / (ics.std() + 1e-12), len(ics)), flush=True)
+ic, ir = section_rank_ic(Pens, Y[va], sec_t[va])
+print("ENSEMBLE valIC %.4f valIR %.3f n=%d" % (ic, ir, len(va)), flush=True)
 
-save_weights(models, a.out, extra={"hp": {k: v for k, v in vars(a).items()}, "val_ic": float(ics.mean()),
-                                   "val_ir": float(ics.mean() / (ics.std() + 1e-12))})
+save_weights(models, a.out, extra={"hp": {k: v for k, v in vars(a).items()}, "val_ic": ic, "val_ir": ir})
 print("weights ->", a.out, flush=True)
 
 rows = []

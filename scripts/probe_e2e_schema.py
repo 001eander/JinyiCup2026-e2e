@@ -8,13 +8,13 @@ import os
 import sys
 
 import dai
-import numpy as np
 import pandas as pd
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 
 from e2e_pipeline import MODEL_PATH, predict_factor  # noqa: E402
+from submission_main import section_rank_ic  # noqa: E402
 
 START = "2022-01-01 00:00:00"
 END = "2022-03-01 23:59:59"
@@ -25,18 +25,18 @@ VWAP_TABLE = "cpt_jyc_2026_vwap"
 
 
 def rank_ic(factor, label):
+    """按 submission_main.section_rank_ic 的口径报告 IC 与 IC_IR。"""
     f = factor.copy()
     f["date"] = pd.to_datetime(f["date"])
     lb = label.copy()
     lb["date"] = pd.to_datetime(lb["date"])
     m = f.merge(lb, on=["date", "instrument"], how="inner")
-    ics = []
-    for _, g in m.groupby("date"):
-        if len(g) < 50:
-            continue
-        ics.append(g["factor"].corr(g["vwap_return"], method="spearman"))
-    ics = np.array(ics)
-    return float(np.nanmean(ics)), float(np.nanmean(ics) / (np.nanstd(ics) + 1e-12)), len(ics), len(m)
+    m = m.drop_duplicates(["date", "instrument"])
+    p = m.pivot(index="date", columns="instrument", values="factor")
+    t = m.pivot(index="date", columns="instrument", values="vwap_return")
+    t = t.reindex(index=p.index, columns=p.columns)
+    ic, ir = section_rank_ic(p.to_numpy(), t.to_numpy(), p.index.to_numpy())
+    return float(ic), float(ir), len(m)
 
 
 def labels(sd, ed, insts):

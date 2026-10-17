@@ -1,52 +1,21 @@
 """数据源解析的回归测试: 验证集环境的 datasources 不能被正式环境表名兜底。
 
-本地/容器缺 numpy、torch、dai 时用最小桩模块导入 e2e_pipeline, 只测解析逻辑。
+本地/容器缺 numpy、torch、dai 时用 tests/stubs.py 的桩模块导入 e2e_pipeline,
+只测解析逻辑。数据源 seam 在 ticket 6 迁到 submission_main, 这里先保留
+e2e_pipeline 的入口。
 运行: python -m unittest discover -s tests -v
 """
 
+import os
 import sys
 import types
 import unittest
-from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO))
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
 
-
-def _ensure(name, **attrs):
-    try:
-        mod = __import__(name)
-    except ImportError:
-        mod = types.ModuleType(name)
-        for key, val in attrs.items():
-            setattr(mod, key, val)
-        sys.modules[name] = mod
-    for key, val in attrs.items():
-        if not hasattr(mod, key):
-            setattr(mod, key, val)
-    return mod
-
-
-np = _ensure("numpy", ndarray=object)
-pd = _ensure("pandas", DataFrame=object)
-torch = _ensure(
-    "torch",
-    zeros=lambda *a, **k: None,
-    tensor=lambda *a, **k: None,
-    device=lambda *a, **k: "cpu",
-    dtype=object,
-)
-nn = types.SimpleNamespace(
-    Module=object,
-    Parameter=lambda x=None, **k: x,
-    Linear=lambda *a, **k: None,
-    LayerNorm=lambda *a, **k: None,
-    Sequential=lambda *a, **k: None,
-    TransformerEncoderLayer=lambda *a, **k: None,
-    TransformerEncoder=lambda *a, **k: None,
-)
-torch.nn = nn
-_ensure("dai", query=lambda *a, **k: None)
+from tests import stubs  # noqa: E402,F401  (先装桩, 再导入被测模块)
 
 import e2e_pipeline as ep  # noqa: E402
 

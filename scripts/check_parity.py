@@ -3,6 +3,7 @@ import numpy as np, pandas as pd, torch
 sys.path.insert(0, "/home/aiuser/work/jinyi-cup")
 from e2e_model import load_weights
 from e2e_pipeline import predict_factor
+from submission_main import cross_section_ranks
 from _dev_datasources import DEV_DATASOURCES
 
 X = np.load("artifacts/ds/X.npy", mmap_mode="r")
@@ -28,7 +29,7 @@ with torch.no_grad():
         x = np.ascontiguousarray(X[t - L + 1:t + 1].transpose(1, 0, 2))
         xt = torch.from_numpy(x).to(dev)
         acc = np.mean([m(xt).cpu().numpy() for m in models], axis=0)
-        cache[sec_t[i]] = pd.Series(acc).rank(pct=True).to_numpy()
+        cache[sec_t[i]] = cross_section_ranks(np.asarray([acc]))[0]
 
 chk = []
 for dt_, grp in pf.groupby("date"):
