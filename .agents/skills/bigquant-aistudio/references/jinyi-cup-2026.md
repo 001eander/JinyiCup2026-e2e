@@ -44,7 +44,7 @@
                  filters={"date": [sd, ed], "instrument": insts}).df()
   ```
 
-  大查询按年分块,并且始终带 `instrument` 过滤。漏掉股票池过滤会把全市场的数据拉下来,直接撞内存看门狗。
+  大查询按年分块,并且始终带 `instrument` 过滤。漏掉股票池过滤会把全市场的数据拉下来,内存迅速逼近 cgroup 的 16GiB 上限,进程可能被 OOM 杀掉(见 SKILL.md 的"坑"一节)。
 
 ## 评分规则
 
