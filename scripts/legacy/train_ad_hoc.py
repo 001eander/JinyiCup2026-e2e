@@ -1,5 +1,10 @@
-import argparse, json, time, numpy as np, pandas as pd, torch
+import argparse, json, os, sys, time, numpy as np, pandas as pd, torch
 from torch import nn
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+from submission_main import (  # noqa: E402
+    cross_section_ranks, cross_section_zscores, section_rank_ic, turnover,
+)
 
 p = argparse.ArgumentParser()
 p.add_argument("--L", type=int, default=8)
@@ -30,16 +35,8 @@ va_sec = np.where((sec_t >= "2022-01-01") & (sec_t <= "2022-03-01") & (sec_tidx 
 print("train sections", len(tr_sec), "valid", len(va_sec), flush=True)
 tr_sub = tr_sec[np.linspace(0, len(tr_sec) - 1, 40).astype(int)]
 
-Yr = np.full_like(Y, np.nan)
-Yz = np.full_like(Y, np.nan)
-for i in range(Y.shape[0]):
-    row = Y[i]
-    ok = np.isfinite(row)
-    if ok.sum() < 50:
-        continue
-    r = row[ok]
-    Yz[i, ok] = (r - r.mean()) / (r.std() + 1e-12)
-    Yr[i, ok] = pd.Series(r).rank(pct=True).to_numpy() - 0.5
+Yr = cross_section_ranks(Y)
+Yz = cross_section_zscores(Y)
 
 def window(t):
     ti = int(sec_tidx[t])
@@ -87,18 +84,9 @@ def evaluate(model, secs):
             x, _, _, _, tid = sec_tensors(t)
             preds.append(model(x, tid).cpu().numpy())
     P = np.stack(preds)
-    ics = []
-    for j, t in enumerate(secs):
-        ok = np.isfinite(Yr[t])
-        if ok.sum() < 50:
-            continue
-        p = pd.Series(P[j][ok]).rank().to_numpy()
-        y = pd.Series(Yr[t][ok]).rank().to_numpy()
-        ics.append(np.corrcoef(p, y)[0, 1])
-    ics = np.array(ics)
-    R = pd.DataFrame({i: pd.Series(P[j]).rank(pct=True) for j, i in enumerate(range(len(secs)))})
-    turn = float(np.nanmean(np.abs(np.diff(R.to_numpy(), axis=0))))
-    return float(ics.mean()), float(ics.mean() / (ics.std() + 1e-12)), turn, P
+    secs = np.asarray(secs)
+    ic, ir = section_rank_ic(P, Y[secs], sec_t[secs])
+    return ic, ir, turnover(P), P
 
 def train_one(seed):
     torch.manual_seed(seed); np.random.seed(seed)
@@ -150,15 +138,8 @@ for m in models:
     _, _, _, P = evaluate(m, va_sec)
     Ps.append(P)
 Pens = np.mean([pd.DataFrame(P).rank(pct=True).to_numpy() for P in Ps], axis=0)
-ics = []
-for j, t in enumerate(va_sec):
-    ok = np.isfinite(Yr[t])
-    p = pd.Series(Pens[j][ok]).rank().to_numpy()
-    y = pd.Series(Yr[t][ok]).rank().to_numpy()
-    ics.append(np.corrcoef(p, y)[0, 1])
-ics = np.array(ics)
-R = pd.DataFrame({i: pd.Series(Pens[j]).rank(pct=True) for j, i in enumerate(range(len(va_sec)))})
-print("ENSEMBLE val IC %.4f IR %.3f turn %.4f n=%d" % (ics.mean(), ics.mean()/(ics.std()+1e-12), float(np.nanmean(np.abs(np.diff(R.to_numpy(), axis=0)))), len(ics)), flush=True)
+ic, ir = section_rank_ic(Pens, Y[va_sec], sec_t[va_sec])
+print("ENSEMBLE val IC %.4f IR %.3f turn %.4f n=%d" % (ic, ir, turnover(Pens), len(va_sec)), flush=True)
 
 insts = np.load("/tmp/ds/insts.npy")
 rows = []

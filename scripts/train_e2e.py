@@ -21,7 +21,8 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from e2e_model import SEQ_LEN, SeqModel, save_weights  # noqa: E402
 from e2e_pipeline import (build_tensor, load_bars, make_targets,  # noqa: E402
-                          section_frame, _ranks, _table)
+                          section_frame, _table)
+from submission_main import cross_section_ranks, cross_section_zscores, section_rank_ic  # noqa: E402
 from _dev_datasources import DEV_DATASOURCES  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -128,7 +129,8 @@ sec_tidx = np.load(os.path.join(a.tensor_dir, "sec_tidx.npy"))
 T, N, F = X.shape
 print("X", X.shape, flush=True)
 
-Yr, Yz = _ranks(Y)
+Yr = cross_section_ranks(Y)
+Yz = cross_section_zscores(Y)
 valid = sec_tidx >= a.L - 1
 tr = np.where(valid & (sec_t < a.train_end))[0]
 va = np.where(valid & (sec_t >= a.val_start) & (sec_t <= a.val_end))[0]
@@ -157,16 +159,7 @@ def predict(model, secs):
 
 
 def ic_ir(P, secs):
-    ics = []
-    for j, i in enumerate(secs):
-        ok = np.isfinite(Yr[i])
-        if ok.sum() < 50:
-            continue
-        pp = pd.Series(P[j][ok]).rank().to_numpy()
-        yy = pd.Series(Yr[i][ok]).rank().to_numpy()
-        ics.append(np.corrcoef(pp, yy)[0, 1])
-    ics = np.array(ics)
-    return float(ics.mean()), float(ics.mean() / (ics.std() + 1e-12))
+    return section_rank_ic(P, Y[secs], sec_t[secs])
 
 
 models = []
