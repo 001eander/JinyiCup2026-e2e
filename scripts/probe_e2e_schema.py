@@ -43,13 +43,13 @@ REDUCED_COLS = ["adjust_factor", "open", "high", "low", "close", "deal_number",
 def load_e2e(sd, ed, insts):
     mp = json.load(open(os.path.join(REPO, "instrument_map.json")))
     inv = {v: k for k, v in mp.items()}
-    ids = [mp[c] for c in insts if c in mp]
     cols = ",".join(["date", "instrument_id"] + REDUCED_COLS)
-    b = dai.query(f"SELECT {cols} FROM {E2E_TABLE}",
-                  filters={"date": [sd, ed], "instrument_id": ids}).df()
+    # DAI 的 filter 不支持 instrument_id, 只按日期过滤; e2e 表本身只含比赛股票池
+    b = dai.query(f"SELECT {cols} FROM {E2E_TABLE}", filters={"date": [sd, ed]}).df()
     print("raw", b.shape, flush=True)
     b["instrument"] = b["instrument_id"].map(inv)
     b = b.dropna(subset=["instrument"])
+    b = b[b["instrument"].isin(set(insts))]
     b["date"] = pd.to_datetime(b["date"])
 
     for c in PRICE_COLS:
