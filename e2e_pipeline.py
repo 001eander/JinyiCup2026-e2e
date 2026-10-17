@@ -61,6 +61,7 @@ _REDUCED_PRICE_COLS = [
     "bid_price1", "bid_price2", "bid_price3",
 ]
 _INSTRUMENT_MAP = None
+_BAR_SCHEMA = {}
 
 
 def _instrument_map():
@@ -196,23 +197,41 @@ def _prepare_e2e(b, insts):
     return b[["date", "instrument"] + SNAPSHOT_COLS]
 
 
-def _query_bars(table, sd, ed, insts):
-    """返回 (raw, schema)。优先按全字段表查; 列缺失时改查 e2e 裁剪表。"""
+def _query_full(table, sd, ed, insts):
     cols = ",".join(["date", "instrument"] + SNAPSHOT_COLS)
-    try:
-        b = dai.query(f"SELECT {cols} FROM {table}", filters={"date": [sd, ed], "instrument": insts}).df()
-        if len(b):
-            b["date"] = pd.to_datetime(b["date"])
-        return b, "full"
-    except Exception as exc:  # noqa: BLE001
-        print(f"[warn] {table} 不是全字段表({exc!r}), 尝试 e2e 裁剪表", flush=True)
+    b = dai.query(f"SELECT {cols} FROM {table}", filters={"date": [sd, ed], "instrument": insts}).df()
+    if len(b):
+        b["date"] = pd.to_datetime(b["date"])
+    return b
+
+
+def _query_reduced(table, sd, ed):
     # instrument_id 不支持放在 filters 里 (会触发 BigDB 断言), 只按日期过滤;
     # e2e 表本身只含比赛股票池, 行数可控。
     cols = ",".join(["date", "instrument_id"] + _REDUCED_BAR_COLS)
     b = dai.query(f"SELECT {cols} FROM {table}", filters={"date": [sd, ed]}).df()
     if len(b):
         b["date"] = pd.to_datetime(b["date"])
-    return b, "e2e"
+    return b
+
+
+def _query_bars(table, sd, ed, insts):
+    """返回 (raw, schema)。优先按全字段表查; 列缺失时改查 e2e 裁剪表。
+
+    表结构只探测一次, 之后按月分块的查询直接走已确认的分支。
+    """
+    schema = _BAR_SCHEMA.get(table)
+    if schema is None:
+        try:
+            b = _query_full(table, sd, ed, insts)
+            _BAR_SCHEMA[table] = "full"
+            return b, "full"
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] {table} 不是全字段表({exc!r}), 尝试 e2e 裁剪表", flush=True)
+            _BAR_SCHEMA[table] = "e2e"
+    if schema == "full":
+        return _query_full(table, sd, ed, insts), "full"
+    return _query_reduced(table, sd, ed), "e2e"
 
 
 def load_bars(datasources, sd, ed, insts):
