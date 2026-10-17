@@ -14,7 +14,7 @@ AIStudio 是 VS Code Web(包名 `aistudio`,基于 VS Code 1.88)套了一层 open
 - 健康检查:`/aistudio/studios/<studioId>/healthz`,页面每约 3 秒轮询一次
 - 容器实测规格:Rocky Linux 9.8、A100-80GB、Python 3.11.8(pyenv,torch+cu121)、Node 24、tmux、sshd 在 2222。没有 gh 和 uv(uv 可用 `curl -LsSf https://astral.sh/uv/install.sh | sh` 装)
 - 容器能直接 SSH 访问 GitHub,git push/pull 双向可用
-- 内存:cgroup 上限 16GB,另有一个约 2GB 的常驻内存看门狗(见"坑"一节)
+- 内存:cgroup 上限 16GiB(实测 `memory.max` = 17179869184),IDE 自身空载常驻约 2GiB;没有发现单进程内存上限,cgroup 满时用户进程最先被 OOM 杀(见"坑"一节)
 
 ## 三条通道
 
@@ -89,7 +89,7 @@ paste 和 Enter 必须分两次工具调用。紧跟在同一次调用里,回车
 setsid nohup sh -c 'python -u scripts/xxx.py > artifacts/xxx.log 2>&1; echo "EXIT=$?" >> artifacts/xxx.log' > /dev/null 2>&1 < /dev/null &
 ```
 
-末尾写 `EXIT=` 标记,轮询时靠它区分"跑完了"、"还在跑"、"被杀"(137 = SIGKILL,通常是内存)。
+末尾写 `EXIT=` 标记,轮询时靠它区分"跑完了"、"还在跑"、"被杀"(137 = SIGKILL,通常是 cgroup 内存耗尽)。
 
 轮询的方式是 `shell` 工具跑 `Start-Sleep -Seconds N`(timeout 设得比 N 略大),醒来后用通道一读日志尾部。这个环境没有自主定时器,每一轮轮询就是一个回合。刚启动的任务立刻去读结果常常读到空文件,先睡几十秒再读。
 
@@ -97,13 +97,20 @@ setsid nohup sh -c 'python -u scripts/xxx.py > artifacts/xxx.log 2>&1; echo "EXI
 
 landing 页卡在"创建工作空间"且计时超过约 15 分钟时,抓控制台和网络确认:`list_console_messages` 里全是 `get workspace status error`、`list_network_requests` 里 healthz 清一色 502,说明容器没起来,页面不会自己恢复。把结论报给用户,让用户决定重启还是继续等,不要无限轮询下去。
 
-## 坑(全部实测踩过)
+## 坑(实测踩过,标注未核实的除外)
 
 - **`type_text` 逐键模拟,长命令必丢字符**。终端里出现过 `GITSSHCOMMAND BM SHKC` 这种乱码。给终端送文本一律用 paste 事件。
 - **Enter 与粘贴分两次调用**,理由见通道二。
 - **execute 的代码必须能自行结束**。`await new Promise(() => {})` 会把工具调用永久挂死。等待用 `setTimeout` 包 Promise 或用 shell 的 `Start-Sleep`。
 - **heredoc 结束符别漏**。漏了终端会停在续行提示符,补救办法是单独贴一个结束符再回车。
-- **约 2GB 常驻内存看门狗**:进程 RSS 超了就被 SIGKILL(EXIT=137),没有 traceback,日志只是停止增长。可写 memmap 的脏页计入常驻;只读 mmap 走页缓存,不计。应对措施:特征用 float32、DataFrame 逐列构建、大查询按年分块并加 instrument 过滤、先跑轻量查询再建大张量。诊断顺序:日志停更 -> `ps` 里进程消失 -> `free -m` 内存已释放。
+- **内存上限是整个 cgroup 的 16GiB,没有发现单进程配额**:2026-10-17 实测 `/sys/fs/cgroup/memory.max` = 17179869184,`ulimit -a` 的 RSS/地址空间/data seg 全是 unlimited,`systemd-oomd` 不存在,按 watch/oom/monitor/guard 扫描进程也没有看到常驻的看门狗。用户进程带 `oom_score_adj=999`,cgroup 总量被占满时内核 OOM killer 先杀它们,所以症状是 SIGKILL(EXIT=137)、没有 traceback、日志只是停止增长。内核日志里 python 被杀时的 anon RSS 是 2.8GiB 到 4.5GiB,都低于 16GiB,更像是 cgroup 总量触顶导致的,单进程到阈值解释不了;不过容器里的 `dmesg` 可能读到宿主 ring buffer,这些条目的归属未核实。应对措施:特征用 float32、DataFrame 逐列构建、大查询按年分块并加 instrument 过滤、先跑轻量查询再建大张量,理由都是压住 cgroup 总量。诊断顺序:日志停更 -> `ps` 里进程消失 -> `free -m` 内存已释放。重测:
+  ```bash
+  cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.events
+  ulimit -a
+  ps -ef | grep -iE "watch|oom|monitor|guard" | grep -v grep
+  dmesg | grep -iE "out of memory|killed process" | tail -6
+  ```
+  未核实:`memory.max` 历史上是否更低(例如 4GiB);平台是否另有一个按进程监控的 userspace 组件,上面的进程扫描只能排除名字里带 watch/oom/monitor/guard 的。本 cgroup 的 `memory.events` 记录过 7 次 `oom_kill`,但不记时间和当时用量。
 - **antd 树形复选框每点一次就重渲染**,旧 DOM 引用全部失效。循环里每次重新 `querySelectorAll`。
 - **React 受控 textarea 要用原生 setter 赋值再派发 input 事件**,直接改 `.value` 不生效:
   ```js
