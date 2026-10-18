@@ -296,18 +296,11 @@ def resolve_table(datasources, key, required=False):
 
     先按键名精确匹配语义键, 再按键名/表名里的别名片段匹配。找不到时返回 None;
     required=True 则抛 KeyError 并列出平台注入的内容, 绝不回退到任何行情表。
-    精确键命中时直接返回注入值, 与官方 demo 的 `datasources["bar1m"]` 一致,
-    不假设它一定是 str。
+    注入值可以是字符串, 也可以是带 `name`/`table`/`table_name` 等属性的表句柄;
+    `_table_name` 统一把它归一成字符串。
     """
-    want = _norm(key)
-    if hasattr(datasources, "items"):
-        try:
-            for k, v in datasources.items():
-                if _norm(k) == want and v is not None and str(v).strip():
-                    return v
-        except Exception:  # noqa: BLE001
-            pass
     items = _iter_sources(datasources)
+    want = _norm(key)
     for k, v in items:
         if _norm(k) == want:
             return v
