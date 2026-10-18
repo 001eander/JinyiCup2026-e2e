@@ -36,7 +36,7 @@ class ConfigFileTest(unittest.TestCase):
         cfg = sm.load_config(os.path.join(REPO, "config.json"))
         self.assertEqual(cfg["features"], sm.TRAIN_CONFIG["features"])
         self.assertEqual(sorted(cfg["features"]), sorted(sm.feature_names()))
-        self.assertEqual(len(cfg["features"]), 58)
+        self.assertEqual(len(cfg["features"]), len(sm.feature_names()))
         self.assertEqual(cfg["section_times"], sm.TRAIN_CONFIG["section_times"])
 
     def test_config_hash_is_canonical(self):

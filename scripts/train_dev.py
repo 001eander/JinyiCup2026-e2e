@@ -24,6 +24,7 @@ sys.path.insert(0, REPO)
 # 开发容器里的全字段表 (与平台注入的评测表结构一致, 物理名不同)
 DEV_DATASOURCES = {
     "bar30m": "cpt_jyc_2026_stock_bar30m",
+    "bar5m": "cpt_jyc_2026_stock_bar5m",
     "bar1m": "cpt_jyc_2026_stock_bar1m",
     "instruments": "cpt_jyc_2026_instruments",
     "vwap": "cpt_jyc_2026_vwap",

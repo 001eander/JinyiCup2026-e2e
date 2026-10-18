@@ -44,6 +44,14 @@ DATASOURCE_KEYS = ("bar30m", "bar1m", "instruments", "vwap")
 LEVELS = (1, 2, 3, 4, 5)
 
 
+# 由 30 分钟 bar 之外的数据聚合出来的特征: 先由 _intraday_features 计算,
+# build_features 只留同名的 NaN 占位, 由 build_tensor 按月合并覆盖。
+_INTRADAY_FEATURES = (
+    "rv5", "dd5", "mom5", "conc5", "ofi5", "sprd5", "depth5", "trd5",
+    "vwap5", "last5", "vrat5", "trend5", "first5", "range5",
+)
+
+
 def feature_names():
     """可计算的全部特征名; 顺序固定, config 只从中挑选和排序。"""
     names = ["ret1", "r2", "r4", "r8", "rday", "gap", "hilo", "clv", "vwapdev", "vwappos"]
@@ -52,10 +60,16 @@ def feature_names():
     names += ["imb5", "oimb5", "imb5d", "oimb5d", "spread", "sprddev", "volr", "amtr",
               "volsr", "logvol", "logamt", "logtr", "avgtradesz", "depth", "cntdepth",
               "volsd", "relhigh", "rvol"]
+    # 多日上下文: 8 根 30 分钟 bar 只有一天, 这些特征把 5/10/20 日窗口显式带进来。
+    names += ["ret5d", "ret10d", "ret20d", "vol20d", "pos20d", "volr20",
+              "amtr20", "hi20", "lo20", "skew20", "kurt20", "turn20"]
+    # 5 分钟 bar 聚合出的日内路径特征, 需要平台注入 bar5m。
+    names += list(_INTRADAY_FEATURES)
     return names
 
 
 FEATURE_NAMES = feature_names()
+BASE_FEATURE_NAMES = tuple(n for n in FEATURE_NAMES if n not in _INTRADAY_FEATURES)
 
 
 def _config_time(value, name):
@@ -595,7 +609,27 @@ def _compute_features(bars):
     add("volsd", _prev_std(g, "close", 8) / c)
     add("relhigh", c / (g["close"].transform(lambda s: s.shift(1).rolling(8, min_periods=2).max()) + 1e-9))
     add("rvol", b["volume"] / (_prev_mean(g, "volume", 8) ** 2 + 1e-9))
-    return out[["date", "instrument"] + FEATURE_NAMES]
+
+    # 多日上下文。30 分钟 bar 每天 9 根, 40/80/160 根约等于 5/10/20 日。
+    pct = g["close"].pct_change()
+    add("ret5d", c / g["close"].shift(40) - 1)
+    add("ret10d", c / g["close"].shift(80) - 1)
+    add("ret20d", c / g["close"].shift(160) - 1)
+    add("vol20d", pct.transform(lambda s: s.rolling(160, min_periods=20).std()))
+    lo20 = g["low"].transform(lambda s: s.rolling(160, min_periods=20).min())
+    hi20 = g["high"].transform(lambda s: s.rolling(160, min_periods=20).max())
+    add("pos20d", (c - lo20) / (hi20 - lo20 + 1e-9))
+    add("volr20", b["volume"] / (g["volume"].transform(
+        lambda s: s.rolling(160, min_periods=20).mean()) + 1e-9))
+    add("amtr20", b["amount"] / (g["amount"].transform(
+        lambda s: s.rolling(160, min_periods=20).mean()) + 1e-9))
+    add("hi20", c / (hi20 + 1e-9) - 1)
+    add("lo20", c / (lo20 + 1e-9) - 1)
+    add("skew20", pct.transform(lambda s: s.rolling(160, min_periods=40).skew()))
+    add("kurt20", pct.transform(lambda s: s.rolling(160, min_periods=40).kurt()))
+    add("turn20", g["volume"].transform(lambda s: s.rolling(20, min_periods=4).mean())
+        / (g["volume"].transform(lambda s: s.rolling(160, min_periods=20).mean()) + 1e-9))
+    return out[["date", "instrument"] + list(BASE_FEATURE_NAMES)]
 
 
 def build_features(bars, features):
@@ -605,7 +639,112 @@ def build_features(bars, features):
     if unknown:
         raise ValueError(f"未知特征 {', '.join(unknown)}; 可选特征共 {len(FEATURE_NAMES)} 个")
     out = _compute_features(bars)
+    for name in names:
+        if name not in out.columns:
+            # 5 分钟路径特征由 _intraday_features 提供; 这里只放占位列,
+            # build_tensor 会按月合并后覆盖。
+            out[name] = np.float32(np.nan)
     return out[["date", "instrument"] + names]
+
+
+_INTRADAY_COLS = (
+    ["date", "instrument", "open", "high", "low", "close", "volume", "amount", "deal_number"]
+    + [f"bid_price{i}" for i in LEVELS] + [f"ask_price{i}" for i in LEVELS]
+    + [f"bid_volume{i}" for i in LEVELS] + [f"ask_volume{i}" for i in LEVELS]
+    + [f"bid_num_orders{i}" for i in LEVELS] + [f"ask_num_orders{i}" for i in LEVELS]
+)
+
+
+def _intraday_features(raw, times):
+    """5 分钟 bar 聚合成每个 30 分钟 bar 的日内路径特征。
+
+    每根 5 分钟 bar 归到 >= 它的最近 30 分钟时点; 间隔超过 30 分钟
+    (午休、隔夜) 的 bar 丢掉。返回 date, instrument 加 _INTRADAY_FEATURES。
+    """
+    if raw is None or len(raw) == 0:
+        return None
+    keep = [c for c in _INTRADAY_COLS if c in raw.columns]
+    raw = raw.loc[:, keep].copy()
+    raw = raw.sort_values(["instrument", "date"], kind="mergesort").reset_index(drop=True)
+    stamps = raw["date"].to_numpy().astype("datetime64[ns]")
+    t = np.asarray(times, dtype="datetime64[ns]")
+    idx = np.searchsorted(t, stamps, side="left")
+    ok = idx < len(t)
+    mapped = np.full(len(raw), np.datetime64("NaT"), dtype="datetime64[ns]")
+    mapped[ok] = t[idx[ok]]
+    gap = mapped - stamps
+    ok = ok & (gap >= np.timedelta64(0, "m")) & (gap <= np.timedelta64(30, "m"))
+    if not ok.any():
+        return None
+    raw = raw.loc[ok].copy()
+    raw["date"] = mapped[ok]
+    raw["instrument"] = raw["instrument"].astype(str)
+
+    bidv = raw[[f"bid_volume{i}" for i in LEVELS]].sum(axis=1)
+    askv = raw[[f"ask_volume{i}" for i in LEVELS]].sum(axis=1)
+    allv = bidv + askv + 1e-9
+    raw["ofi"] = (bidv - askv) / allv
+    raw["sprd"] = (raw["ask_price1"] - raw["bid_price1"]) / raw["close"].replace(0, np.nan)
+    raw["depth"] = allv / raw["volume"].replace(0, np.nan)
+    raw["ret_all"] = raw.groupby("instrument", sort=False)["close"].pct_change()
+    first_close = raw.groupby(["date", "instrument"], sort=False)["close"].transform("first")
+    raw["cum"] = raw["close"] / first_close.replace(0, np.nan)
+    raw["peak"] = raw.groupby(["date", "instrument"], sort=False)["cum"].cummax()
+    raw["dd"] = raw["cum"] / raw["peak"].replace(0, np.nan) - 1.0
+
+    g = raw.groupby(["date", "instrument"], sort=False, observed=True)
+    out = pd.DataFrame({
+        "rv5": g["ret_all"].std(),
+        "dd5": g["dd"].min(),
+        "mom5": g["close"].last() / g["open"].first().replace(0, np.nan) - 1.0,
+        "conc5": g["volume"].max() / g["volume"].sum().replace(0, np.nan),
+        "ofi5": g["ofi"].mean(),
+        "sprd5": g["sprd"].mean(),
+        "depth5": g["depth"].mean(),
+        "trd5": g["deal_number"].mean(),
+        "vwap5": g["amount"].sum() / g["volume"].sum().replace(0, np.nan)
+                 / g["close"].last().replace(0, np.nan) - 1.0,
+        "last5": g["ret_all"].last(),
+        "vrat5": g["volume"].last() / g["volume"].mean().replace(0, np.nan),
+        "trend5": (g["close"].last() - g["open"].first())
+                  / (g["high"].max() - g["low"].min() + 1e-9),
+        "first5": g["ret_all"].first(),
+        "range5": (g["high"].max() - g["low"].min())
+                  / g["close"].last().replace(0, np.nan),
+    }).reset_index()
+    out["instrument"] = out["instrument"].astype(str)
+    return out[["date", "instrument"] + list(_INTRADAY_FEATURES)]
+
+
+def load_intraday_features(datasources, start, end, instruments, times):
+    """按月读取 5 分钟 bar 并聚合成 30 分钟日内特征。
+
+    平台注入的 bar5m 不存在时返回 None, 让 30 分钟特征照常工作。
+    按月分块是为了把单次查询控制在约一百万行。
+    """
+    table = resolve_table(datasources, "bar5m")
+    if not table:
+        return None
+    insts = [str(x) for x in instruments]
+    start_ts, end_ts = pd.Timestamp(start), pd.Timestamp(end)
+    cursor = start_ts.normalize().replace(day=1)
+    frames = []
+    while cursor <= end_ts:
+        nxt = cursor + pd.offsets.MonthBegin(1)
+        chunk_end = min(nxt - pd.Timedelta(seconds=1), end_ts)
+        raw = dai.query(
+            f"SELECT {', '.join(_INTRADAY_COLS)} FROM {table}",
+            filters={"date": [cursor.strftime("%Y-%m-%d %H:%M:%S"),
+                              chunk_end.strftime("%Y-%m-%d %H:%M:%S")],
+                     "instrument": insts}).df()
+        if len(raw):
+            part = _intraday_features(raw, times)
+            if part is not None:
+                frames.append(part)
+        cursor = nxt
+    if not frames:
+        return None
+    return pd.concat(frames, ignore_index=True)
 
 
 def _normalize_block(block):
@@ -688,6 +827,15 @@ def build_tensor(datasources, sections, instruments, cfg, log=print):
             used_sources.append(source)
         feat = build_features(bars, feats)
         del bars
+        if any(n in _INTRADAY_FEATURES for n in feats):
+            intra = load_intraday_features(datasources, load_start, core_end, insts, times)
+            if intra is not None:
+                drop = [n for n in _INTRADAY_FEATURES if n in feat.columns]
+                feat = feat.drop(columns=drop)
+                feat = feat.merge(intra, on=["date", "instrument"], how="left")
+        for name in feats:
+            if name not in feat.columns:
+                feat[name] = np.float32(np.nan)
         inside = (feat["date"] >= core_start) & (feat["date"] <= core_end)
         feat = feat.loc[inside]
         rows = feat["date"].map(tpos)
@@ -1044,9 +1192,11 @@ def train_and_save(datasources, config_path=None, checkpoint_path=None, log=prin
     """
     cfg = TRAIN_CONFIG if config_path is None else load_config(config_path)
     checkpoint_path = MODEL_PATH if checkpoint_path is None else checkpoint_path
-    sd, ed = cfg["train_start"], cfg["train_end"]
+    sd = cfg["train_start"]
     val_start, val_end = cfg["val_start"], cfg["val_end"]
-    data_end = max(pd.Timestamp(ed), pd.Timestamp(val_end)).strftime("%Y-%m-%d %H:%M:%S")
+    # 训练集是 < val_start 的截面, 验证集是 val_start..val_end;
+    # 加载到 val_end 即可, train_end 只是数据区间上界, 不必把 2022-2024 全量装进张量。
+    data_end = pd.Timestamp(val_end).strftime("%Y-%m-%d %H:%M:%S")
     insts = sorted(section_frame(datasources, sd, data_end, cfg=cfg)["instrument"]
                    .unique().tolist())
     sec = (section_frame(datasources, sd, data_end, insts, cfg)
