@@ -9,6 +9,7 @@
 - 包内 `datasources` 是唯一的行情数据来源, 不回退到任何写死的行情表 (ADR-0002)。
 """
 
+import base64
 import hashlib
 import json
 import os
@@ -929,14 +930,20 @@ class SeqModel(nn.Module):
 
 
 def _encode_models(models):
+    """权重按 float16 base64 存, 控制 JSON 体积。
+
+    平台提交有文件大小限制; 5 个 96 维模型如果按 6 位小数文本存会到 25 MB。
+    float16 对推理精度的影响远小于集成本身的方差, 加载时再转回 float32。
+    """
     encoded = []
     for m in models:
         sd = {}
         for k, v in m.state_dict().items():
-            t = v.detach().cpu()
-            sd[k] = {"dtype": str(t.dtype).replace("torch.", ""),
-                     "shape": list(t.shape),
-                     "data": np.round(t.reshape(-1).numpy(), 6).tolist()}
+            arr = v.detach().cpu().contiguous().numpy().astype(np.float16)
+            sd[k] = {"dtype": "float32",
+                     "shape": list(v.shape),
+                     "encoding": "base64-fp16",
+                     "data": base64.b64encode(arr.tobytes()).decode("ascii")}
         encoded.append({"cfg": m.cfg, "state_dict": sd})
     return encoded
 
@@ -969,8 +976,13 @@ def load_checkpoint(path, config):
         m = SeqModel(**item["cfg"])
         sd = {}
         for k, meta in item["state_dict"].items():
-            t = torch.tensor(meta["data"], dtype=getattr(torch, meta["dtype"]))
-            sd[k] = t.reshape(meta["shape"])
+            if meta.get("encoding") == "base64-fp16":
+                raw = base64.b64decode(meta["data"])
+                arr = np.frombuffer(raw, dtype=np.float16).astype(np.float32)
+                sd[k] = torch.from_numpy(np.ascontiguousarray(arr.reshape(meta["shape"])))
+            else:
+                t = torch.tensor(meta["data"], dtype=getattr(torch, meta["dtype"]))
+                sd[k] = t.reshape(meta["shape"])
         m.load_state_dict(sd)
         m.eval()
         models.append(m)
