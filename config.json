@@ -1,20 +1,22 @@
 {
   "seq_len": 8,
-  "d_model": 64,
+  "d_model": 96,
   "nhead": 4,
-  "nlayers": 2,
+  "nlayers": 3,
   "dropout": 0.2,
   "weight_decay": 0.0001,
   "w_mse": 1.0,
   "w_to": 0.3,
-  "epochs": 8,
-  "steps": 400,
+  "epochs": 12,
+  "steps": 600,
   "ksec": 8,
   "lr": 0.001,
   "seeds": [
     0,
     1,
-    2
+    2,
+    3,
+    4
   ],
   "train_start": "2020-01-01 00:00:00",
   "train_end": "2024-12-31 23:59:59",
