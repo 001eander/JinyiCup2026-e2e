@@ -117,7 +117,8 @@ class NotebookPackageTest(unittest.TestCase):
         self.assertIn("train_and_save(datasources)", code)
         self.assertIn("main(datasources", code)
         self.assertIn('factor_data["date"]', code)
-        self.assertIn("M.jyc_eval._latest(factor_data=factor_data, show=True)", code)
+        self.assertIn("M.jyc_eval._latest(factor_data=factor_data,", code)
+        self.assertIn("start_date=start_date", code)
 
 
 if __name__ == "__main__":
