@@ -819,7 +819,10 @@ def build_tensor(datasources, sections, instruments, cfg, log=print):
                                                hour=23, minute=59, second=59))
         if core_end < core_start:
             continue
-        load_start = core_start - pd.Timedelta(days=buffer_days)
+        # 第一年不要把查询起点推到数据开始之前: 2019-12 没有分区, dai 会返回空表,
+        # 白白走一遍 1 分钟聚合。代价只是 2020 年前 20 日的多日特征为 NaN。
+        load_start = max(core_start - pd.Timedelta(days=buffer_days),
+                         pd.Timestamp(cfg["train_start"]))
         bars, source = load_bars(datasources,
                                  load_start.strftime("%Y-%m-%d %H:%M:%S"),
                                  core_end.strftime("%Y-%m-%d %H:%M:%S"), insts, cfg)
