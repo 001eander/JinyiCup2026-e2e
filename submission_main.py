@@ -731,11 +731,16 @@ def load_intraday_features(datasources, start, end, instruments, times):
     while cursor <= end_ts:
         nxt = cursor + pd.offsets.MonthBegin(1)
         chunk_end = min(nxt - pd.Timedelta(seconds=1), end_ts)
-        raw = dai.query(
-            f"SELECT {', '.join(_INTRADAY_COLS)} FROM {table}",
-            filters={"date": [cursor.strftime("%Y-%m-%d %H:%M:%S"),
-                              chunk_end.strftime("%Y-%m-%d %H:%M:%S")],
-                     "instrument": insts}).df()
+        try:
+            raw = dai.query(
+                f"SELECT {', '.join(_INTRADAY_COLS)} FROM {table}",
+                filters={"date": [cursor.strftime("%Y-%m-%d %H:%M:%S"),
+                                  chunk_end.strftime("%Y-%m-%d %H:%M:%S")],
+                         "instrument": insts}).df()
+        except Exception as exc:  # noqa: BLE001
+            # 平台只给 30 分钟表权限时, 日内特征整体缺省, 模型仍可推理。
+            print(f"[warn] 5 分钟表 {table} 查询失败({exc!r}), 跳过日内特征", flush=True)
+            return None
         if len(raw):
             part = _intraday_features(raw, times)
             if part is not None:
