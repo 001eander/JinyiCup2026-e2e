@@ -649,9 +649,8 @@ def build_features(bars, features):
 
 _INTRADAY_COLS = (
     ["date", "instrument", "open", "high", "low", "close", "volume", "amount", "deal_number"]
-    + [f"bid_price{i}" for i in LEVELS] + [f"ask_price{i}" for i in LEVELS]
+    + ["ask_price1", "bid_price1"]
     + [f"bid_volume{i}" for i in LEVELS] + [f"ask_volume{i}" for i in LEVELS]
-    + [f"bid_num_orders{i}" for i in LEVELS] + [f"ask_num_orders{i}" for i in LEVELS]
 )
 
 
@@ -823,6 +822,8 @@ def build_tensor(datasources, sections, instruments, cfg, log=print):
         # 白白走一遍 1 分钟聚合。代价只是 2020 年前 20 日的多日特征为 NaN。
         load_start = max(core_start - pd.Timedelta(days=buffer_days),
                          pd.Timestamp(cfg["train_start"]))
+        if load_start > core_end:
+            continue
         bars, source = load_bars(datasources,
                                  load_start.strftime("%Y-%m-%d %H:%M:%S"),
                                  core_end.strftime("%Y-%m-%d %H:%M:%S"), insts, cfg)
