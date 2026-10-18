@@ -215,11 +215,43 @@ def _norm(name):
     return re.sub(r"[^a-z0-9]", "", str(name).lower())
 
 
+# 平台注入值可能是字符串, 也可能是表句柄/命名对象。按顺序尝试这些字段, 最后退回 str()。
+_TABLE_NAME_ATTRS = ("table", "table_name", "name", "id", "identifier", "source", "value", "path")
+
+
+def _table_name(value):
+    """把 datasources 的一个值归一成可用于 SQL 的表名; 无法识别时返回 None。"""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace").strip() or None
+    if isinstance(value, dict):
+        if hasattr(value, "get"):
+            for key in _TABLE_NAME_ATTRS:
+                inner = value.get(key)
+                if inner:
+                    return str(inner).strip()
+            strings = [v for v in value.values() if isinstance(v, str) and v.strip()]
+            if len(strings) == 1:
+                return strings[0].strip()
+    for attr in _TABLE_NAME_ATTRS:
+        inner = getattr(value, attr, None)
+        if inner:
+            return str(inner).strip()
+    text = str(value).strip()
+    if text and text.lower() not in ("none", "nan", "<none>") and not text.startswith("<"):
+        return text
+    return None
+
+
 def _iter_sources(datasources):
     """把平台注入的 datasources 展开成 [(键, 表名), ...]。
 
     支持 dict-like、表名列表/元组/集合、带 `name` 的对象, 以及值本身是
-    `{"name"/"table"/"id": ...}` 的嵌套映射。
+    `{"name"/"table"/"id"/"table_name": ...}` 的嵌套映射。值不是字符串时
+    用 `_table_name` 归一, 不再直接丢弃。
     """
     if datasources is None:
         return []
@@ -236,14 +268,7 @@ def _iter_sources(datasources):
 
     out = []
     for k, v in items:
-        name = v
-        if hasattr(v, "items") and not isinstance(v, (str, bytes)):
-            name = v.get("table") or v.get("name") or v.get("id") if hasattr(v, "get") else None
-        elif not isinstance(v, (str, bytes)) and hasattr(v, "name"):
-            name = v.name
-        if name is None:
-            continue
-        name = str(name).strip()
+        name = _table_name(v)
         if name:
             out.append(("" if k is None else str(k), name))
     return out
@@ -271,9 +296,18 @@ def resolve_table(datasources, key, required=False):
 
     先按键名精确匹配语义键, 再按键名/表名里的别名片段匹配。找不到时返回 None;
     required=True 则抛 KeyError 并列出平台注入的内容, 绝不回退到任何行情表。
+    精确键命中时直接返回注入值, 与官方 demo 的 `datasources["bar1m"]` 一致,
+    不假设它一定是 str。
     """
-    items = _iter_sources(datasources)
     want = _norm(key)
+    if hasattr(datasources, "items"):
+        try:
+            for k, v in datasources.items():
+                if _norm(k) == want and v is not None and str(v).strip():
+                    return v
+        except Exception:  # noqa: BLE001
+            pass
+    items = _iter_sources(datasources)
     for k, v in items:
         if _norm(k) == want:
             return v
@@ -361,11 +395,15 @@ def _section_ends(stamps, section_times):
     return np.unique(ends.astype("datetime64[ns]"))
 
 
+class BarSchemaError(ValueError):
+    """注入的表不是全字段结构; 这是配置错误, 不能悄悄降级到 1 分钟表。"""
+
+
 def _require_full_schema(frame, table, extra=()):
     missing = [c for c in ["instrument"] + SNAPSHOT_COLS + list(extra)
                if c not in frame.columns]
     if missing:
-        raise ValueError(
+        raise BarSchemaError(
             f"表 {table} 不是全字段 bar 表, 缺少 {', '.join(missing)}; "
             f"只接受 date, instrument 加 {len(SNAPSHOT_COLS)} 个快照列的全字段结构")
 
@@ -454,10 +492,18 @@ def load_bars(datasources, start, end, instruments, cfg=None):
     keys = cfg["datasources"]
     t30 = resolve_table(datasources, keys["bar30m"])
     if t30:
-        bars = _query_bar_rows(t30, start, end, instruments)
-        if len(bars):
-            return bars[["date", "instrument"] + SNAPSHOT_COLS], "30m"
-        print(f"[warn] 30 分钟表 {t30} 在区间内为空, 改用 1 分钟聚合", flush=True)
+        try:
+            bars = _query_bar_rows(t30, start, end, instruments)
+        except BarSchemaError:
+            # 注入的 30 分钟表结构不对是配置错误, 直接报出表名, 不降级掩盖。
+            raise
+        except Exception as exc:  # noqa: BLE001
+            # 平台可能注入了 30 分钟逻辑名但没有该表权限; 官方 demo 只用 bar1m。
+            print(f"[warn] 30 分钟表 {t30} 不可用({exc!r}), 改用 1 分钟聚合", flush=True)
+        else:
+            if len(bars):
+                return bars[["date", "instrument"] + SNAPSHOT_COLS], "30m"
+            print(f"[warn] 30 分钟表 {t30} 在区间内为空, 改用 1 分钟聚合", flush=True)
     t1 = resolve_table(datasources, keys["bar1m"], required=True)
     lo, hi = pd.Timestamp(start), pd.Timestamp(end)
     pieces, cursor = [], lo.normalize()
@@ -594,13 +640,14 @@ def _bar_source(datasources, start, end, cfg, log):
             frame = dai.query(f"SELECT DISTINCT date FROM {t30}",
                               filters={"date": [start, end]}).df()
         except Exception as exc:  # noqa: BLE001
-            # 注入的表查不动就是配置/权限问题; 静默换 1 分钟会掩盖它, 和 load_bars 一致直接报错。
-            raise ValueError(f"查询 30 分钟表 {t30} 失败: {exc!r}") from exc
-        stamps = pd.DatetimeIndex(pd.to_datetime(frame["date"])) if len(frame) else []
-        if len(stamps):
-            return "30m", np.sort(stamps.unique().to_numpy().astype("datetime64[ns]"))
-        # 只有表存在但区间内为空时才回退, 这是一条显式的降级路径。
-        log(f"[warn] 30 分钟表 {t30} 在区间内为空, 改用 1 分钟聚合")
+            # 平台可能注入 30 分钟逻辑名却没有该表权限; 与 load_bars 一样降级到 bar1m。
+            log(f"[warn] 30 分钟表 {t30} 不可用({exc!r}), 改用 1 分钟聚合")
+        else:
+            stamps = pd.DatetimeIndex(pd.to_datetime(frame["date"])) if len(frame) else []
+            if len(stamps):
+                return "30m", np.sort(stamps.unique().to_numpy().astype("datetime64[ns]"))
+            # 只有表存在但区间内为空时才回退, 这是一条显式的降级路径。
+            log(f"[warn] 30 分钟表 {t30} 在区间内为空, 改用 1 分钟聚合")
     t1 = resolve_table(datasources, keys["bar1m"], required=True)
     try:
         frame = dai.query(f"SELECT DISTINCT date FROM {t1}",

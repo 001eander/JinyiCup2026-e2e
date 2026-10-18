@@ -79,15 +79,22 @@ class LoadBarsSchemaTest(unittest.TestCase):
             self._load(frame)
         self.assertIn("val_stock_bar30m", str(ctx.exception))
 
-    def test_failed_query_raises_with_table_name(self):
-        def boom(sql, **kwargs):
-            raise RuntimeError("permission denied")
+    def test_unavailable_30m_falls_back_to_1m(self):
+        import pandas as pd
 
-        with mock.patch.object(sm.dai, "query", boom):
-            with self.assertRaises(ValueError) as ctx:
-                sm.load_bars({"bar30m": "val_stock_bar30m"}, "2022-01-04 00:00:00",
-                             "2022-01-04 23:59:59", ["000001"])
-        self.assertIn("val_stock_bar30m", str(ctx.exception))
+        frame = pd.DataFrame(_bar_rows(["2022-01-04 09:30:00"]))
+
+        def query(sql, **kwargs):
+            if "val_stock_bar30m" in sql:
+                raise RuntimeError("permission denied")
+            return _Query(frame)
+
+        with mock.patch.object(sm.dai, "query", query):
+            bars, source = sm.load_bars(
+                {"bar30m": "val_stock_bar30m", "bar1m": "val_stock_bar1m"},
+                "2022-01-04 00:00:00", "2022-01-04 23:59:59", ["000001"])
+        self.assertEqual(source, "1m")
+        self.assertEqual(len(bars), 1)
 
 
 @unittest.skipUnless(HAS_PANDAS and HAS_NUMPY, "需要真实的 numpy/pandas")
@@ -169,16 +176,28 @@ class AdjustFactorTest(unittest.TestCase):
 
 
 class BarSourceTest(unittest.TestCase):
-    def test_30m_query_failure_raises_with_table_name(self):
-        def boom(sql, **kwargs):
-            raise RuntimeError("permission denied")
+    @unittest.skipUnless(HAS_PANDAS and HAS_NUMPY, "需要真实的 numpy/pandas")
+    def test_unavailable_30m_falls_back_to_1m(self):
+        import pandas as pd
 
-        with mock.patch.object(sm.dai, "query", boom):
-            with self.assertRaises(ValueError) as ctx:
-                sm._bar_source({"bar30m": "val_stock_bar30m", "bar1m": "val_stock_bar1m"},
-                               "2022-01-03 00:00:00", "2022-01-05 23:59:59",
-                               sm.TRAIN_CONFIG, lambda *_: None)
-        self.assertIn("val_stock_bar30m", str(ctx.exception))
+        ends = pd.DataFrame({"date": ["2022-01-04 09:30:00", "2022-01-04 10:00:00"]})
+
+        def query(sql, **kwargs):
+            if "val_stock_bar30m" in sql:
+                raise RuntimeError("permission denied")
+            return _Query(ends)
+
+        logs = []
+        with mock.patch.object(sm.dai, "query", query):
+            source, stamps = sm._bar_source({"bar30m": "val_stock_bar30m",
+                                             "bar1m": "val_stock_bar1m"},
+                                            "2022-01-03 00:00:00",
+                                            "2022-01-05 23:59:59",
+                                            sm.TRAIN_CONFIG, logs.append)
+        self.assertEqual(source, "1m")
+        self.assertEqual([str(pd.Timestamp(s)) for s in stamps],
+                         ["2022-01-04 09:30:00", "2022-01-04 10:00:00"])
+        self.assertTrue(any("val_stock_bar30m" in line for line in logs))
 
     @unittest.skipUnless(HAS_PANDAS and HAS_NUMPY, "需要真实的 numpy/pandas")
     def test_empty_30m_falls_back_to_1m(self):

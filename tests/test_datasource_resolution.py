@@ -42,6 +42,29 @@ class ResolveTableTest(unittest.TestCase):
         table = types.SimpleNamespace(name="val_stock_bar1m")
         self.assertEqual(sm.resolve_table({"bar1m": table}, "bar1m"), "val_stock_bar1m")
 
+    def test_object_with_str_only(self):
+        class Handle:
+            def __init__(self, name):
+                self._name = name
+
+            def __str__(self):
+                return self._name
+
+        ds = {
+            "bar1m": Handle("val_stock_bar1m"),
+            "bar5m": Handle("val_stock_bar5m"),
+            "bar15m": Handle("val_stock_bar15m"),
+            "bar30m": Handle("val_stock_bar30m"),
+        }
+        self.assertEqual(sm.resolve_table(ds, "bar1m"), "val_stock_bar1m")
+        self.assertEqual(sm.resolve_table(ds, "bar30m"), "val_stock_bar30m")
+
+    def test_nested_table_name_key(self):
+        self.assertEqual(
+            sm.resolve_table({"vwap": {"table_name": "val_vwap"}}, "vwap"),
+            "val_vwap",
+        )
+
     def test_nested_dict_value(self):
         for shape in ({"name": "val_vwap"}, {"table": "val_vwap"}, {"id": "val_vwap"}):
             with self.subTest(shape=shape):
