@@ -38,6 +38,7 @@ REQUIRED_KEYS = (
     "w_mse", "w_to", "epochs", "steps", "ksec", "lr", "seeds",
     "train_start", "train_end", "val_start", "val_end", "buffer_days",
     "section_times", "features", "datasources",
+    "cross_layers", "pool", "feat_drop", "swa_epochs",
 )
 
 DATASOURCE_KEYS = ("bar30m", "bar1m", "instruments", "vwap")
@@ -97,7 +98,13 @@ def validate_config(cfg):
     if not isinstance(cfg["buffer_days"], int) or isinstance(cfg["buffer_days"], bool) \
             or cfg["buffer_days"] < 0:
         raise ValueError(f"config buffer_days 必须是非负整数, 收到 {cfg['buffer_days']!r}")
-    for key in ("lr", "dropout", "weight_decay", "w_mse", "w_to"):
+    for key in ("cross_layers", "swa_epochs"):
+        value = cfg[key]
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise ValueError(f"config {key} 必须是非负整数, 收到 {value!r}")
+    if cfg["pool"] not in ("mean", "attn"):
+        raise ValueError(f"config pool 必须是 mean 或 attn, 收到 {cfg['pool']!r}")
+    for key in ("lr", "dropout", "weight_decay", "w_mse", "w_to", "feat_drop"):
         value = cfg[key]
         if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
             raise ValueError(f"config {key} 必须是非负数, 收到 {value!r}")
@@ -105,6 +112,8 @@ def validate_config(cfg):
         raise ValueError(f"config lr 必须为正数, 收到 {cfg['lr']!r}")
     if not 0.0 <= float(cfg["dropout"]) < 1.0:
         raise ValueError(f"config dropout 必须在 [0, 1), 收到 {cfg['dropout']!r}")
+    if not 0.0 <= float(cfg["feat_drop"]) < 1.0:
+        raise ValueError(f"config feat_drop 必须在 [0, 1), 收到 {cfg['feat_drop']!r}")
 
     seeds = cfg["seeds"]
     if not isinstance(seeds, (list, tuple)) or not seeds:
@@ -904,25 +913,50 @@ def peak_rss_gib():
 
 
 class SeqModel(nn.Module):
-    def __init__(self, n_feat, seq_len, d_model, nhead, nlayers, dropout):
+    def __init__(self, n_feat, seq_len, d_model, nhead, nlayers, dropout,
+                 cross_layers=0, pool="mean"):
         super().__init__()
         self.cfg = dict(n_feat=n_feat, seq_len=seq_len, d_model=d_model,
-                        nhead=nhead, nlayers=nlayers, dropout=dropout)
+                        nhead=nhead, nlayers=nlayers, dropout=dropout,
+                        cross_layers=int(cross_layers), pool=str(pool))
         self.proj = nn.Linear(n_feat, d_model)
         self.pos = nn.Parameter(torch.zeros(1, seq_len, d_model))
         layer = nn.TransformerEncoderLayer(d_model, nhead, d_model * 2, dropout,
                                            batch_first=True, activation="gelu")
         self.enc = nn.TransformerEncoder(layer, nlayers)
+        # 每只股票先独立编码 8 根 30 分钟 bar; 再让同一个截面里的股票互相 attend,
+        # 学习相对强弱和截面结构。cross_layers=0 时与旧模型完全一致。
+        self.cross_layers = int(cross_layers)
+        if self.cross_layers:
+            cross_layer = nn.TransformerEncoderLayer(
+                d_model, nhead, d_model * 2, dropout,
+                batch_first=True, activation="gelu")
+            self.cross = nn.TransformerEncoder(cross_layer, self.cross_layers)
+        else:
+            self.cross = None
+        self.pool = str(pool)
+        if self.pool == "attn":
+            self.pool_score = nn.Linear(d_model, 1)
         self.head = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, 1))
 
     def forward(self, x):
-        shp = x.shape
-        if x.dim() == 4:
-            x = x.reshape(-1, shp[-2], shp[-1])
-        h = self.enc(self.proj(x) + self.pos).mean(dim=1)
+        # 训练/推理传进来的布局是 [股票, bar, 特征] 或 [section, 股票, bar, 特征]。
+        squeeze = x.dim() == 3
+        if squeeze:
+            x = x.unsqueeze(0)
+        b, n, l, f = x.shape
+        h = self.enc(self.proj(x.reshape(b * n, l, f)) + self.pos)
+        if self.pool == "attn":
+            w = torch.softmax(self.pool_score(h), dim=1)
+            h = (h * w).sum(dim=1)
+        else:
+            h = h.mean(dim=1)
+        h = h.view(b, n, -1)
+        if self.cross is not None:
+            h = self.cross(h)
         out = self.head(h).squeeze(-1)
-        if len(shp) == 4:
-            out = out.view(shp[0], shp[1])
+        if squeeze:
+            out = out.squeeze(0)
         return out
 
 
@@ -1117,6 +1151,8 @@ def fit_ensemble(accessor, targets, config, log=print):
     ksec = int(config["ksec"])
     n_feat = len(config["features"])
     wdecay = float(config["weight_decay"])
+    feat_drop = float(config.get("feat_drop", 0.0))
+    swa_epochs = int(config.get("swa_epochs", 0))
 
     y = np.asarray(targets["y"], dtype=np.float32)
     sections = np.asarray(targets["sections"])
@@ -1126,12 +1162,16 @@ def fit_ensemble(accessor, targets, config, log=print):
     Yr = cross_section_ranks(y)
     Yz = cross_section_zscores(y)
 
-    def get(i):
+    def get(i, train=False):
         x = np.ascontiguousarray(accessor(int(i))).transpose(1, 0, 2)
+        xt = torch.from_numpy(np.ascontiguousarray(x)).to(dev)
+        if train and feat_drop > 0:
+            # 训练时随机把一部分特征置零; 特征是截面标准化后的值, 0 就是中性值。
+            keep = (torch.rand_like(xt) >= feat_drop).to(xt.dtype)
+            xt = xt * keep
         r = torch.from_numpy(np.ascontiguousarray(Yr[int(i)])).to(dev)
         z = torch.from_numpy(np.ascontiguousarray(Yz[int(i)])).to(dev)
-        return (torch.from_numpy(np.ascontiguousarray(x)).to(dev),
-                torch.nan_to_num(r), torch.nan_to_num(z), torch.isfinite(r))
+        return xt, torch.nan_to_num(r), torch.nan_to_num(z), torch.isfinite(r)
 
     def predict(model, secs):
         model.eval()
@@ -1152,13 +1192,16 @@ def fit_ensemble(accessor, targets, config, log=print):
         np.random.seed(int(seed))
         model = SeqModel(n_feat=n_feat, seq_len=seq_len, d_model=int(config["d_model"]),
                          nhead=int(config["nhead"]), nlayers=int(config["nlayers"]),
-                         dropout=float(config["dropout"])).to(dev)
+                         dropout=float(config["dropout"]),
+                         cross_layers=int(config.get("cross_layers", 0)),
+                         pool=str(config.get("pool", "mean"))).to(dev)
         opt = torch.optim.AdamW(model.parameters(), lr=float(config["lr"]),
                                 weight_decay=wdecay)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(
             opt, int(config["epochs"]) * int(config["steps"]))
         starts = np.arange(len(tr) - ksec)
         best_ir, best_state = -9.0, None
+        swa_states = []
         for ep in range(int(config["epochs"])):
             model.train()
             rng = np.random.default_rng(int(seed) * 100 + ep)
@@ -1166,7 +1209,7 @@ def fit_ensemble(accessor, targets, config, log=print):
                               replace=False)
             for st in pick:
                 chunk = tr[st:st + ksec]
-                xs, rs, zs, ms = zip(*[get(i) for i in chunk])
+                xs, rs, zs, ms = zip(*[get(i, True) for i in chunk])
                 xs = torch.stack(xs); rs = torch.stack(rs)
                 zs = torch.stack(zs); ms = torch.stack(ms)
                 pred = model(xs)
@@ -1192,6 +1235,19 @@ def fit_ensemble(accessor, targets, config, log=print):
                 best_ir = ir
                 best_state = {k: v.detach().cpu().clone()
                               for k, v in model.state_dict().items()}
+            if swa_epochs > 0 and ep >= int(config["epochs"]) - swa_epochs:
+                swa_states.append({k: v.detach().cpu().clone()
+                                   for k, v in model.state_dict().items()})
+        if swa_states:
+            # 最后几个 epoch 的权重平均, 比按单点 valIR 选 best epoch 更稳。
+            swa = {k: torch.stack([s[k] for s in swa_states]).mean(0)
+                   for k in swa_states[0]}
+            model.load_state_dict(swa)
+            ic, ir, to = report(predict(model, va), va)
+            log(f"seed {seed} swa valIC {ic:.4f} valIR {ir:.3f} turnover {to:.4f}")
+            if ir > best_ir:
+                best_ir = ir
+                best_state = swa
         if best_state is not None:
             model.load_state_dict(best_state)
         models.append(model)
