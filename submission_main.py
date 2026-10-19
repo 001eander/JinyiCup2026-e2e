@@ -1153,6 +1153,7 @@ def fit_ensemble(accessor, targets, config, log=print):
     wdecay = float(config["weight_decay"])
     feat_drop = float(config.get("feat_drop", 0.0))
     swa_epochs = int(config.get("swa_epochs", 0))
+    bag_frac = float(config.get("bag_frac", 1.0))
 
     y = np.asarray(targets["y"], dtype=np.float32)
     sections = np.asarray(targets["sections"])
@@ -1199,7 +1200,16 @@ def fit_ensemble(accessor, targets, config, log=print):
                                 weight_decay=wdecay)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(
             opt, int(config["epochs"]) * int(config["steps"]))
-        starts = np.arange(len(tr) - ksec)
+        # 每个种子只看训练截面的一个子样本, 让集成成员之间真正去相关。
+        if bag_frac < 1.0:
+            bag_rng = np.random.default_rng(int(seed) * 1000 + 7)
+            n_bag = max(ksec + 1, int(round(len(tr) * bag_frac)))
+            tr_seed = np.sort(bag_rng.choice(tr, size=n_bag, replace=False))
+        else:
+            tr_seed = tr
+        tr_sub_seed = (tr_seed[np.linspace(0, len(tr_seed) - 1, 40).astype(int)]
+                       if len(tr_seed) > 40 else tr_seed)
+        starts = np.arange(len(tr_seed) - ksec)
         best_ir, best_state = -9.0, None
         swa_states = []
         for ep in range(int(config["epochs"])):
@@ -1208,7 +1218,7 @@ def fit_ensemble(accessor, targets, config, log=print):
             pick = rng.choice(starts, size=min(int(config["steps"]), len(starts)),
                               replace=False)
             for st in pick:
-                chunk = tr[st:st + ksec]
+                chunk = tr_seed[st:st + ksec]
                 xs, rs, zs, ms = zip(*[get(i, True) for i in chunk])
                 xs = torch.stack(xs); rs = torch.stack(rs)
                 zs = torch.stack(zs); ms = torch.stack(ms)
@@ -1228,7 +1238,7 @@ def fit_ensemble(accessor, targets, config, log=print):
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step(); sched.step()
             ic, ir, to = report(predict(model, va), va)
-            tric, _, _ = report(predict(model, tr_sub), tr_sub)
+            tric, _, _ = report(predict(model, tr_sub_seed), tr_sub_seed)
             log(f"seed {seed} epoch {ep + 1} trainIC {tric:.4f} valIC {ic:.4f} "
                 f"valIR {ir:.3f} turnover {to:.4f}")
             if ir > best_ir:

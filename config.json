@@ -128,5 +128,6 @@
   "cross_layers": 1,
   "pool": "attn",
   "feat_drop": 0.05,
-  "swa_epochs": 4
+  "swa_epochs": 4,
+  "bag_frac": 0.8
 }
