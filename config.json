@@ -125,8 +125,8 @@
     "instruments": "instruments",
     "vwap": "vwap"
   },
-  "cross_layers": 1,
-  "pool": "attn",
+  "cross_layers": 0,
+  "pool": "mean",
   "feat_drop": 0.05,
   "swa_epochs": 4,
   "bag_frac": 0.8
