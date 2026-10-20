@@ -36,6 +36,8 @@ return r;
 
 `base` 从 `location.pathname` 取,天然带上当前 studioId,不需要硬编码。
 
+工作空间重启或会话过期后,这个端点会返回应用 HTML(200)或 502。读长日志以终端 `tail`/`cat` 为准;文件接口只做快速读取。
+
 ### 通道二:执行命令(两次调用,先贴后回车)
 
 第一步,往 xterm 的输入框派发 paste 事件:
@@ -91,11 +93,28 @@ setsid nohup sh -c 'python -u scripts/train_dev.py > artifacts/train.log 2>&1; e
 
 末尾写 `EXIT=` 标记,轮询时靠它区分"跑完了"、"还在跑"、"被杀"(137 = SIGKILL,通常是 cgroup 内存耗尽)。
 
+重定向时 Python 默认块缓冲,命令带 `-u`。查进程用 `pgrep -af <script>`;shell 的 `[1] + done` 表示后台任务结束。
+
 轮询的方式是 `shell` 工具跑 `Start-Sleep -Seconds N`(timeout 设得比 N 略大),醒来后用通道一读日志尾部。这个环境没有自主定时器,每一轮轮询就是一个回合。刚启动的任务立刻去读结果常常读到空文件,先睡几十秒再读。
 
 ## 工作空间加载
 
 landing 页卡在"创建工作空间"且计时超过约 15 分钟时,抓控制台和网络确认:`list_console_messages` 里全是 `get workspace status error`、`list_network_requests` 里 healthz 清一色 502,说明容器没起来,页面不会自己恢复。把结论报给用户,让用户决定重启还是继续等,不要无限轮询下去。
+
+## 操作发现
+
+- **页面 ID 会变**:新开 tab 后 AIStudio 可能从 page 2 移到 page 3。每次先 `list_pages`,不要缓存 pageId。
+- **`artifacts/` 下的脚本要带 `PYTHONPATH=.`**:Python 把脚本所在目录放进 `sys.path[0]`,仓库根不在路径上。
+- **zsh 的 `=` 和 `!`**:`echo ====` 会触发 `=command` 展开,分隔符加引号;`$!` 在括号或双引号里可能触发历史展开,后台 PID 用 `pgrep` 查。
+- **容器自带 LightGBM 4.3.0、XGBoost 1.7.3、CatBoost 1.2.3、sklearn 1.4.2**,Python 3.11.8,路径 `/opt/pyenv/versions/3.11.8`。
+- **`dai.query` 必须带 date 过滤**;`cpt_jyc_2026_exposure` 在开发容器无权限;5 分钟表 `cpt_jyc_2026_stock_bar5m` 是 42 列全字段。
+- **30 分钟表的查询起点不要早于 2020-01**:2019-12 没有分区,查询返回空并触发 1 分钟聚合;把 buffer 起点 clamp 到 2020-01-01。
+- **提交弹窗可能不关闭、也不弹 toast,但请求已经提交**:点"确定"后等几秒,用 `/bigapis/alphathon/v1/submissions?...&order_by=-created_at` 查最新一笔;不要重复点。
+- **同时只接受有限笔 pending**:连续提交两笔后第三笔可能不入库;先等前两笔评分。25MB 的 checkpoint 实测可收。
+- **提交记录的公榜明细**:行首 `+`(`.ant-table-row-expand-icon`)展开五项指标;API 的 `public_score_data` 同样返回。
+- **评测程序 import 的是 `main`**:notebook 作为 `__main__` 执行时 `if __name__ == "__main__"` 挡不住;顶层只在 `datasources` 存在时执行,绝不要用空 dict 调 `main`。
+- **`datasources` 的值可能是表句柄/非字符串**:`resolve_table` 先归一成表名;股票池可回退 `cpt_jyc_2026_instruments`,行情表不回退。
+- **评估区间的最后一天**:`predict_factor` 传 `end_date=... 23:59:59` 才包含 2022-03-01 的 8 个截面;传 `2022-03-01` 只到 280 个截面。`jyc_eval._latest` 带 start/end 时会检查覆盖率,缺最后一天直接 `DataValidationError`。
 
 ## 坑(实测踩过,标注未核实的除外)
 
@@ -121,7 +140,9 @@ landing 页卡在"创建工作空间"且计时超过约 15 分钟时,抓控制�
 
 ## 提交比赛代码
 
-比赛页(`bigquant.com/square/competition/<id>`)上的"提交代码"按钮打开的对话框,文件是从 AIStudio 工作空间的文件树里勾选(不是本地上传)。流程:点"提交代码" -> 在 ant-tree 里逐个勾选文件(每次重新查 DOM)-> 原生 setter 填描述 -> 点"确定" -> 去"提交记录"确认出现新一笔。
+比赛页(`bigquant.com/square/competition/<id>`)上的"提交代码"按钮打开的对话框,文件是从 AIStudio 工作空间的文件树里勾选(不是本地上传)。流程:点"提交代码" -> 在 ant-tree 里逐个勾选文件(每次重新查 DOM)-> 原生 setter 填描述 -> 点"确定"。
+
+点"确定"后弹窗可能不关闭、也不弹 toast,但请求已经提交。等几秒后用 `/bigapis/alphathon/v1/submissions?...&order_by=-created_at` 或"提交记录"确认新一笔;不要重复点。同时只接受有限笔 pending,前两笔未评完时第三笔可能不入库。
 
 提交包只有四个文件,每次勾全这四个:
 
