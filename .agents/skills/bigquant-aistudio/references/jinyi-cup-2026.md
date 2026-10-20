@@ -16,24 +16,21 @@
 - 1 分钟表从 `09:16` 开始(含集合竞价),`09:31..11:30`、`13:01..15:00` 连续;5 分钟表从 `09:25` 开始
 - 这个市场是强反转的:日内动量 `close/pre_close - 1` 与未来 30 分钟收益的 IC 约 -0.07
 
-## 三类表 (不要混用)
+## 两类表 (不要混用)
 
 | 类型 | 表名 | 用途 | 结构 |
 | --- | --- | --- | --- |
 | 开发容器表 | `cpt_jyc_2026_stock_bar1m / 5m / 15m / 30m` | AIStudio 容器里开发、训练 | 42 列;`instrument` + `instrument_id`、`pre_close`、5 档盘口、float 元 |
-| 本地表 | `cpt_jyc_2026_e2e_bar1m / 5m / 15m / 30m` | 审核后下载到本地训练 | 28 列;只有 `instrument_id`、无 `pre_close`、3 档盘口、int 分、缺失 `-1` |
 | 评测表 | 由 `datasources` 逻辑名注入,物理名随公榜/私榜切换 | 平台重跑 `main` 时的数据 | 云端 stock schema;代码不得写死物理表名 |
 
-- `datasources` 的逻辑名只有 `bar1m / bar5m / bar15m / bar30m`,通过 `datasources["bar1m"]` 取表。
-- 股票池可以直接查 `cpt_jyc_2026_instruments`;标签表 `cpt_jyc_2026_vwap` 只用于开发训练。
+- `datasources` 是平台注入的映射;包内用 `submission_main.resolve_table` 按逻辑键 `bar1m / bar5m / bar15m / bar30m / instruments / vwap` 解析物理表名。解析不到行情表时抛 `KeyError`,不回退到写死的行情表。
+- 股票池可以直接查 `cpt_jyc_2026_instruments`(唯一允许写死的元数据表);标签表 `cpt_jyc_2026_vwap` 只在开发容器训练时使用。
 - 验证集在 `start_date` 之前额外提供一年历史,可用于滚动窗口、滞后项和序列模型;输出仍限制在 `start_date ~ end_date`。
-- 如果要在本地表上训练、再在云端评测,特征必须只用两边都有的列:前 3 档盘口、不用 `pre_close`、统一按 `instrument_id` 分组。云端表虽然多出 `pre_close` 和第 4/5 档,预测时也应忽略。
+- 结构只认一种:全字段表。注入表缺 `instrument`、`pre_close` 或盘口不足 5 档时直接报错并带上物理表名,不做列裁剪,也不做结构转换。
 
 ## 数据表
 
 - `cpt_jyc_2026_stock_bar1m / bar5m / bar15m / bar30m`:开发用全字段表,bar1m 共 42 列。含 `instrument` 与 `instrument_id`、`adjust_factor`、`pre_close`、OHLC、`deal_number`、`volume`、`amount`、5 档 `ask/bid_price`、`ask/bid_volume`、`ask/bid_num_orders`。价格是 float 元
-- `cpt_jyc_2026_e2e_bar1m / bar5m / bar15m / bar30m`:端到端赛道供下载的裁剪表,共 28 列。只有 `instrument_id`(没有 `instrument`),没有 `pre_close`,盘口只有 3 档;价格/金额是 int32/int64 分(元×100),缺失值为 `-1`。30 分钟 bar 时点与全字段表一致(`09:25, 10:00, ..., 15:00`)。`e2e_pipeline.load_bars` 先按全字段列查,列不存在时自动切到裁剪表:用随包提交的 `instrument_map.json` 把 `instrument_id` 映射回代码,价格转元、`-1` 转 NaN、3 档补成 5 档、用上一交易日收盘和 `adjust_factor` 推 `pre_close`。2022Q1 实测裁剪表 IC 0.1014 / IR 1.218,全字段表 0.1016 / 1.211
-- `instrument_map.json`:`instrument_id -> instrument` 的静态映射,从全字段开发表生成。ID 在 2020/2022/2024 间稳定;提交时这个文件必须和 `e2e_pipeline.py` 一起上传
 - `cpt_jyc_2026_instruments`:比赛股票池,字段 `date / instrument / name`,每个截面约 999 只;没有 `instrument_id`
 - `cpt_jyc_2026_exposure`:风格暴露
 - 查询方式:
@@ -57,8 +54,8 @@
 - `main(datasources, start_date, end_date)` 完成全部计算,输出且仅输出 `date / instrument / factor` 三列。赛事介绍文字写的是 `score`,但官方 demo 和已成功评分的提交都用 `factor`,平台按 `factor` 处理
 - `date` 必须是约定的 30 分钟采样时点(精确到分钟);每个截面缺失率不超过 40%;不得有重复键、inf 或未来时间
 - 验证集环境没有正式行情表的权限: `datasources` 里的表名是唯一数据来源,禁止在代码里写死 `cpt_jyc_2026_stock_bar1m` / `bar30m` / `vwap`。解析不到时应显式报错,不要回退到正式表名。股票池表 `cpt_jyc_2026_instruments` 官方 demo 直接查询,可作为元数据回退
-- 模型权重存成 JSON 文本随包提交,不超过 50MB
-- 私榜阶段平台在隔离环境用 `train_and_save` 从零重训,冻结后不许改代码、参数、依赖、随机种子。训练脚本必须自成一体、可复现
+- 提交包只有四个文件:`submission_main.py`、`e2e_predict.ipynb`、`transformer_model.json`、`config.json`。checkpoint 是 JSON 文本,不超过 50MB;config 是超参的唯一来源,checkpoint 里带着训练时那份快照,任何一项对不上加载就报错
+- 平台加载随包提交的 checkpoint 后只做推理,从不重训(ADR-0005)。`train_and_save` 只在本地和开发容器里跑,用于复现与合规检查:冻结后不许改代码、参数、依赖、随机种子,训练入口必须自成一体、可复现
 
 ## jyc_eval 的用法与坑
 
