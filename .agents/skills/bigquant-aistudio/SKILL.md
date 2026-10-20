@@ -21,7 +21,7 @@ AIStudio 是 VS Code Web(包名 `aistudio`,基于 VS Code 1.88)。它通过 open
 
 ### 通道一:读文件
 
-用 `vscode-remote-resource` 读取容器文件。它只支持 GET。它比读终端画面快,也更准。
+用 `vscode-remote-resource` 读取容器文件。它只支持 GET。执行命令的结果统一写到 `/tmp/<name>.log`,再用本通道读该文件。不要截屏。
 
 ```js
 const r = await tools["chrome-devtools"].evaluate_script({
@@ -37,7 +37,7 @@ return r;
 
 `base` 从 `location.pathname` 取。这样会自动带上当前 studioId,不用硬编码。
 
-工作空间重启或会话过期后,该端点可能返回应用 HTML(200)或 502。这时改用终端 `tail` 或 `cat`。文件接口只用于快速读取。
+工作空间重启或会话过期后,该端点可能返回应用 HTML(200)或 502。这时刷新或重连工作空间,再读 `/tmp` 文件。不要用截图读结果。
 
 ### 通道二:执行命令
 
@@ -46,7 +46,7 @@ return r;
 第一步,把命令粘贴到 xterm:
 
 ```js
-const cmd = `cd ~/work/jinyi-cup && python -u scripts/train_dev.py > /tmp/train.log 2>&1`;
+const cmd = `cd ~/work/jinyi-cup && python -u scripts/train_dev.py > /tmp/train.log 2>&1; echo "EXIT=$?" >> /tmp/train.log`;
 const r = await tools["chrome-devtools"].evaluate_script({
   pageId: PAGE_ID,
   function: `() => {
@@ -74,7 +74,7 @@ return "enter sent";
 - 粘贴和回车必须分两次工具调用。否则 xterm 会吃掉回车。
 - 多行 heredoc 可以一次粘贴。
 - 终端没开时,先按 `Control+``。
-- 命令输出较长时,重定向到 `/tmp/<name>.log`,再读该文件。不要靠终端画面。
+- 所有命令都把 stdout/stderr 重定向到 `/tmp/<name>.log`,并在末尾写 `EXIT=$?`。结果一律从该文件读,不要截屏。
 
 ### 通道三:代码同步
 
@@ -94,7 +94,7 @@ return "enter sent";
 - 脚本:`scripts/` 只放 `scripts/train_dev.py`。一次性脚本贴到终端执行。需要保留时,先放进 `scripts/`,用完删除。
 - 大产物(张量、因子 CSV):`artifacts/`。该目录已加入 `.gitignore`。
 - 模型权重:仓库根目录 `transformer_model.json`。该文件被 `.gitignore` 排除。入库时用 `git add -f`。
-- 临时命令输出:`/tmp/<name>.log`。工作空间重建后这些文件会丢失。不要把需要保留的代码、权重或提交包放这里。
+- 命令输出:`/tmp/<name>.log`。所有命令的 stdout/stderr 都写这里,再从该文件读结果。工作空间重建后这些文件会丢失。不要把需要保留的代码、权重或提交包放这里。
 
 ## 长任务与轮询
 
@@ -110,7 +110,7 @@ setsid nohup sh -c 'cd ~/work/jinyi-cup && python -u scripts/train_dev.py > /tmp
 - 日志末尾写 `EXIT=`。轮询时用它判断:任务结束、仍在运行,或被杀(137 = SIGKILL,通常是 cgroup 内存耗尽)。
 - 用 `pgrep -af <script>` 查进程。shell 提示 `[1] + done` 表示后台任务结束。
 - 轮询方法:用 `shell` 工具运行 `Start-Sleep -Seconds N`,timeout 略大于 N。醒来后读 `/tmp/train.log` 的末尾。
-- 任务刚启动时,日志常常为空。先等几十秒,再读。
+- 任务刚启动时,日志常常为空。先等几十秒,再从 `/tmp/train.log` 读。不要截屏。
 
 ## 工作空间加载
 
@@ -123,6 +123,7 @@ landing 页停在"创建工作空间"超过约 15 分钟时,检查控制台和�
 
 ## 操作发现
 
+- 命令结果统一从 `/tmp/<name>.log` 读。终端只用于输入命令。不要截屏读结果。
 - 页面 ID 会变。新开 tab 后,AIStudio 可能从 page 2 移到 page 3。每次先调用 `list_pages`。不要缓存 pageId。
 - `artifacts/` 下的脚本要带 `PYTHONPATH=.`。Python 会把脚本所在目录放进 `sys.path[0]`,仓库根不在其中。
 - zsh 会展开 `=` 和 `!`。`echo ====` 会触发 `=command` 展开,分隔符要加引号。`$!` 在括号或双引号里可能触发历史展开。查后台 PID 用 `pgrep`。
@@ -152,13 +153,13 @@ landing 页停在"创建工作空间"超过约 15 分钟时,检查控制台和�
   - 内核日志里 python 被杀时的 anon RSS 是 2.8GiB 到 4.5GiB,低于 16GiB。这更像 cgroup 总量触顶,单进程阈值解释不了。容器里的 `dmesg` 可能读到宿主 ring buffer,这些条目的归属未核实。
   - 应对:特征用 float32;DataFrame 逐列构建;大查询按年分块,并加 instrument 过滤;先跑轻量查询,再建大张量。目的都是压住 cgroup 总量。
   - 诊断顺序:日志停更 -> `ps` 里进程消失 -> `free -m` 内存已释放。
-  - 重测:
+  - 重测时,把输出写到 `/tmp/mem.log`:
 
     ```bash
-    cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.events
-    ulimit -a
-    ps -ef | grep -iE "watch|oom|monitor|guard" | grep -v grep
-    dmesg | grep -iE "out of memory|killed process" | tail -6
+    { cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/memory.current /sys/fs/cgroup/memory.events; \
+      ulimit -a; \
+      ps -ef | grep -iE "watch|oom|monitor|guard" | grep -v grep; \
+      dmesg | grep -iE "out of memory|killed process" | tail -6; } > /tmp/mem.log 2>&1
     ```
 
   - 未核实:`memory.max` 历史上是否更低(例如 4GiB)。平台是否另有按进程监控的 userspace 组件。上面的进程扫描只能排除名字里带 watch/oom/monitor/guard 的。本 cgroup 的 `memory.events` 记录过 7 次 `oom_kill`,但不记时间和当时用量。
