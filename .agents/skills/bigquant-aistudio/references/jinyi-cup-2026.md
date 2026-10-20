@@ -32,7 +32,7 @@
 
 - `cpt_jyc_2026_stock_bar1m / bar5m / bar15m / bar30m`:开发用全字段表,bar1m 共 42 列。含 `instrument` 与 `instrument_id`、`adjust_factor`、`pre_close`、OHLC、`deal_number`、`volume`、`amount`、5 档 `ask/bid_price`、`ask/bid_volume`、`ask/bid_num_orders`。价格是 float 元
 - `cpt_jyc_2026_instruments`:比赛股票池,字段 `date / instrument / name`,每个截面约 999 只;没有 `instrument_id`
-- `cpt_jyc_2026_exposure`:风格暴露
+- `cpt_jyc_2026_exposure`:风格暴露;开发容器无权限,平台评估内部使用
 - 查询方式:
 
   ```python
@@ -68,7 +68,8 @@
 - 返回的 Outputs 实例超过 64K 不缓存(警告而已)
 - `stress_stability` 对因子取负不是反对称的(-0.24 变 +0.06),它对负值有额外处理
 - 评估耗时约 2-4 分钟,其中风格剔除(取残差)占大头
-- **本地代理指标只信 IC**:逐截面 rank IC 的均值与平台 ic_mean 量级吻合;换手率的本地代理和平台实测连序关系都对不上,换手只能送平台测
+- **本地代理指标只信 IC**:逐截面 rank IC 的均值与平台 ic_mean 量级吻合;换手率的本地代理和平台实测连序关系都对不上,换手只能送平台测。IC_IR/Sharpe/Stress 的本地提升也不保证平台
+- **平台公榜区间是 2022-01-01 至 2022-03-01 23:59:59,共 288 个截面**。`predict_factor` 的 `end_date` 必须带 `23:59:59`;传 `2022-03-01` 只输出 280 个截面,`jyc_eval._latest` 带 start/end 时会报 `DataValidationError`
 
 ## 上一次会话的成绩基线(平台 2022Q1,288 截面)
 
@@ -80,3 +81,14 @@
 | 端到端序列模型(3 种子集成,w_to=0.3) | 1.769 | 0.093 | 52.36 | 1.653 | 0.642 |
 
 demo 模型 IC 为负的原因:全局池化 z-score 作用于非平稳的价格水平,加上 MSE 拟合原始收益,模型学到了强反转市场里错误的方向。取负后指标精确镜像。
+
+## 当前提交基线
+
+| 版本 | 公榜 | ic_mean | ic_ir | sharpe | stress | turnover |
+| --- | --- | --- | --- | --- | --- | --- |
+| v1 | 0.57069 | 0.0908 | 1.5646 | 42.877 | 1.5118 | 0.5947 |
+| v2 | 0.59425 | 0.0937 | 1.6114 | 43.238 | 1.5730 | 0.6025 |
+| v3 | 0.62471 | 0.0954 | 1.6547 | 46.318 | 1.5743 | 0.6091 |
+| v5（本地，pending） | - | 0.0973 | 1.847 | 53.29 | 1.715 | 0.622 |
+
+v3 是当前公榜最好的一笔。v5 bagging 已提交，id `a7168c25`，等平台分。
