@@ -165,6 +165,20 @@ class ValidateConfigTest(unittest.TestCase):
             sm.validate_config(cfg)
         self.assertIn("val_end", str(ctx.exception))
 
+    def test_unknown_arch_raises(self):
+        cfg = copy.deepcopy(sm.TRAIN_CONFIG)
+        cfg["arch"] = "lstm"
+        with self.assertRaises(ValueError) as ctx:
+            sm.validate_config(cfg)
+        self.assertIn("arch", str(ctx.exception))
+
+    def test_patch_len_over_seq_len_raises(self):
+        cfg = copy.deepcopy(sm.TRAIN_CONFIG)
+        cfg["patch_len"] = cfg["seq_len"] + 1
+        with self.assertRaises(ValueError) as ctx:
+            sm.validate_config(cfg)
+        self.assertIn("patch_len", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

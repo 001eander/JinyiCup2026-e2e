@@ -8,6 +8,7 @@ import inspect
 import math
 import os
 import sys
+import tempfile
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -68,6 +69,45 @@ class FitEnsembleTest(unittest.TestCase):
         for key in ("val_ic", "val_ir", "turnover", "n_val_sections"):
             self.assertIn(key, metrics)
         self.assertTrue(calls, "accessor 应该被调用")
+
+    def test_patchtst_arch_trains_and_roundtrips(self):
+        feats, y, sections = _synthetic()
+
+        def accessor(i):
+            i = int(i)
+            lo = max(0, i - SEQ + 1)
+            window = np.zeros((SEQ, NAMES, N_FEAT), dtype=np.float32)
+            chunk = feats[lo:i + 1]
+            window[SEQ - len(chunk):] = chunk
+            return np.ascontiguousarray(window)
+
+        targets = {"y": y, "sections": sections,
+                   "train": np.arange(SEQ - 1, 16), "val": np.arange(16, SECTIONS),
+                   "train_sub": np.arange(SEQ - 1, 16)}
+        cfg = {"arch": "patchtst", "seq_len": SEQ, "patch_len": 1, "patch_stride": 1,
+               "d_model": 8, "nhead": 2, "nlayers": 1, "dropout": 0.0,
+               "weight_decay": 1e-4, "w_mse": 1.0, "w_to": 0.3, "epochs": 1,
+               "steps": 2, "ksec": 2, "lr": 1e-3, "seeds": [0], "features": ["f0", "f1"]}
+
+        models, metrics = sm.fit_ensemble(accessor, targets, cfg, log=lambda *a, **k: None)
+
+        self.assertEqual(len(models), 1)
+        self.assertIsInstance(models[0], sm.PatchTSTModel)
+        self.assertTrue(math.isfinite(metrics["val_ir"]))
+
+        # 存读一圈后结构按 arch 分发, 预测逐元素一致 (fp16 编码内)。
+        full_cfg = {"features": ["f0", "f1"], "seq_len": SEQ,
+                    "section_times": ["09:30", "10:00"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "m.json")
+            sm.save_checkpoint(models, path, full_cfg, metrics)
+            loaded, _ = sm.load_checkpoint(path, full_cfg)
+        self.assertIsInstance(loaded[0], sm.PatchTSTModel)
+        x = sm.torch.from_numpy(feats[:1].transpose(1, 0, 2))
+        with sm.torch.no_grad():
+            a = models[0](x).numpy()
+            b = loaded[0](x).numpy()
+        np.testing.assert_allclose(a, b, rtol=1e-2, atol=1e-3)
 
 
 TRAINING_TOKENS = ("for ep", "for epoch", "loss.backward", "AdamW",

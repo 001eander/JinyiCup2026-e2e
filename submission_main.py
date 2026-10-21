@@ -45,6 +45,9 @@ DATASOURCE_KEYS = ("bar30m", "bar1m", "instruments", "vwap")
 
 LEVELS = (1, 2, 3, 4, 5)
 
+# 时序编码器的可选结构; 缺省 transformer 是基线 SeqModel, patchtst 见 PatchTSTModel。
+ARCHS = ("transformer", "patchtst")
+
 
 # 由 30 分钟 bar 之外的数据聚合出来的特征: 先由 _intraday_features 计算,
 # build_features 只留同名的 NaN 占位, 由 build_tensor 按月合并覆盖。
@@ -104,6 +107,17 @@ def validate_config(cfg):
             raise ValueError(f"config {key} 必须是非负整数, 收到 {value!r}")
     if cfg["pool"] not in ("mean", "attn"):
         raise ValueError(f"config pool 必须是 mean 或 attn, 收到 {cfg['pool']!r}")
+    if "arch" in cfg and cfg["arch"] not in ARCHS:
+        raise ValueError(f"config arch 必须是 {' 或 '.join(ARCHS)}, 收到 {cfg['arch']!r}")
+    for key in ("patch_len", "patch_stride"):
+        if key not in cfg:
+            continue
+        value = cfg[key]
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            raise ValueError(f"config {key} 必须是正整数, 收到 {value!r}")
+    if "patch_len" in cfg and int(cfg["patch_len"]) > int(cfg["seq_len"]):
+        raise ValueError(f"config patch_len {cfg['patch_len']} 不能超过 "
+                         f"seq_len {cfg['seq_len']}")
     for key in ("lr", "dropout", "weight_decay", "w_mse", "w_to", "feat_drop"):
         value = cfg[key]
         if not isinstance(value, (int, float)) or isinstance(value, bool) or value < 0:
@@ -916,8 +930,9 @@ class SeqModel(nn.Module):
     def __init__(self, n_feat, seq_len, d_model, nhead, nlayers, dropout,
                  cross_layers=0, pool="mean"):
         super().__init__()
-        self.cfg = dict(n_feat=n_feat, seq_len=seq_len, d_model=d_model,
-                        nhead=nhead, nlayers=nlayers, dropout=dropout,
+        self.cfg = dict(arch="transformer", n_feat=n_feat, seq_len=seq_len,
+                        d_model=d_model, nhead=nhead, nlayers=nlayers,
+                        dropout=dropout,
                         cross_layers=int(cross_layers), pool=str(pool))
         self.proj = nn.Linear(n_feat, d_model)
         self.pos = nn.Parameter(torch.zeros(1, seq_len, d_model))
@@ -958,6 +973,88 @@ class SeqModel(nn.Module):
         if squeeze:
             out = out.squeeze(0)
         return out
+
+
+class PatchTSTModel(nn.Module):
+    """PatchTST 的通道混合变体: 沿时间轴切 patch, 每个 patch 线性嵌入成一个 token。
+
+    与 SeqModel 共享 pool/cross_layers/head, 差别只在嵌入粒度: SeqModel 每根 bar
+    一个 token, 这里每 patch_len 根 bar 一个 token。不用原作的 channel-independent
+    是因为一个 step 有 ksec x 约 999 只股票, 再乘 86 个特征通道显存放不下, 而且
+    特征间的交互本身由横截面标准化后的联合编码承载。
+    """
+
+    def __init__(self, n_feat, seq_len, d_model, nhead, nlayers, dropout,
+                 patch_len=8, patch_stride=8, cross_layers=0, pool="mean"):
+        super().__init__()
+        patch_len = int(patch_len)
+        patch_stride = int(patch_stride)
+        n_patch = (int(seq_len) - patch_len) // patch_stride + 1
+        self.cfg = dict(arch="patchtst", n_feat=n_feat, seq_len=seq_len,
+                        d_model=d_model, nhead=nhead, nlayers=nlayers,
+                        dropout=dropout, patch_len=patch_len,
+                        patch_stride=patch_stride,
+                        cross_layers=int(cross_layers), pool=str(pool))
+        self.patch_len = patch_len
+        self.patch_stride = patch_stride
+        self.proj = nn.Linear(patch_len * n_feat, d_model)
+        self.pos = nn.Parameter(torch.zeros(1, n_patch, d_model))
+        layer = nn.TransformerEncoderLayer(d_model, nhead, d_model * 2, dropout,
+                                           batch_first=True, activation="gelu")
+        self.enc = nn.TransformerEncoder(layer, nlayers)
+        self.cross_layers = int(cross_layers)
+        if self.cross_layers:
+            cross_layer = nn.TransformerEncoderLayer(
+                d_model, nhead, d_model * 2, dropout,
+                batch_first=True, activation="gelu")
+            self.cross = nn.TransformerEncoder(cross_layer, self.cross_layers)
+        else:
+            self.cross = None
+        self.pool = str(pool)
+        if self.pool == "attn":
+            self.pool_score = nn.Linear(d_model, 1)
+        self.head = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, 1))
+
+    def forward(self, x):
+        # 布局与 SeqModel 相同: [股票, bar, 特征] 或 [section, 股票, bar, 特征]。
+        squeeze = x.dim() == 3
+        if squeeze:
+            x = x.unsqueeze(0)
+        b, n, l, f = x.shape
+        h = x.reshape(b * n, l, f)
+        # unfold 出 [BN, n_patch, F, patch_len], 转成时间在内侧的 patch 向量。
+        h = h.unfold(1, self.patch_len, self.patch_stride).permute(0, 1, 3, 2)
+        h = self.proj(h.reshape(h.shape[0], h.shape[1], -1)) + self.pos
+        h = self.enc(h)
+        if self.pool == "attn":
+            w = torch.softmax(self.pool_score(h), dim=1)
+            h = (h * w).sum(dim=1)
+        else:
+            h = h.mean(dim=1)
+        h = h.view(b, n, -1)
+        if self.cross is not None:
+            h = self.cross(h)
+        out = self.head(h).squeeze(-1)
+        if squeeze:
+            out = out.squeeze(0)
+        return out
+
+
+def build_model(config, n_feat):
+    """按 config["arch"] 造时序编码器; 缺省 transformer。两种结构共用一份超参键。"""
+    arch = str(config.get("arch", "transformer"))
+    common = dict(n_feat=n_feat, seq_len=int(config["seq_len"]),
+                  d_model=int(config["d_model"]), nhead=int(config["nhead"]),
+                  nlayers=int(config["nlayers"]), dropout=float(config["dropout"]),
+                  cross_layers=int(config.get("cross_layers", 0)),
+                  pool=str(config.get("pool", "mean")))
+    if arch == "patchtst":
+        return PatchTSTModel(patch_len=int(config.get("patch_len", 8)),
+                             patch_stride=int(config.get("patch_stride", 8)),
+                             **common)
+    if arch == "transformer":
+        return SeqModel(**common)
+    raise ValueError(f"未知 arch {arch!r}, 可选 {', '.join(ARCHS)}")
 
 
 # ==== 6. checkpoint 读写 ====
@@ -1007,7 +1104,15 @@ def load_checkpoint(path, config):
     validate_checkpoint(payload, config, path)
     models = []
     for item in payload["models"]:
-        m = SeqModel(**item["cfg"])
+        mcfg = dict(item["cfg"])
+        # 旧 checkpoint 的 cfg 没有 arch 键, 一律按基线 transformer 处理。
+        arch = mcfg.pop("arch", "transformer")
+        if arch == "transformer":
+            m = SeqModel(**mcfg)
+        elif arch == "patchtst":
+            m = PatchTSTModel(**mcfg)
+        else:
+            raise ValueError(f"checkpoint {path} 含未知 arch {arch!r}")
         sd = {}
         for k, meta in item["state_dict"].items():
             if meta.get("encoding") == "base64-fp16":
@@ -1147,7 +1252,6 @@ def fit_ensemble(accessor, targets, config, log=print):
     "n_val_sections"}。
     """
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    seq_len = int(config["seq_len"])
     ksec = int(config["ksec"])
     n_feat = len(config["features"])
     wdecay = float(config["weight_decay"])
@@ -1191,11 +1295,7 @@ def fit_ensemble(accessor, targets, config, log=print):
     for seed in config["seeds"]:
         torch.manual_seed(int(seed))
         np.random.seed(int(seed))
-        model = SeqModel(n_feat=n_feat, seq_len=seq_len, d_model=int(config["d_model"]),
-                         nhead=int(config["nhead"]), nlayers=int(config["nlayers"]),
-                         dropout=float(config["dropout"]),
-                         cross_layers=int(config.get("cross_layers", 0)),
-                         pool=str(config.get("pool", "mean"))).to(dev)
+        model = build_model(config, n_feat).to(dev)
         opt = torch.optim.AdamW(model.parameters(), lr=float(config["lr"]),
                                 weight_decay=wdecay)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(

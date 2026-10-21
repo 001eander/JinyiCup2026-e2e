@@ -1,5 +1,8 @@
 {
-  "seq_len": 8,
+  "arch": "patchtst",
+  "seq_len": 40,
+  "patch_len": 8,
+  "patch_stride": 8,
   "d_model": 96,
   "nhead": 4,
   "nlayers": 3,
