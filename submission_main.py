@@ -72,6 +72,9 @@ def feature_names():
     names += ["imb5", "oimb5", "imb5d", "oimb5d", "spread", "sprddev", "volr", "amtr",
               "volsr", "logvol", "logamt", "logtr", "avgtradesz", "depth", "cntdepth",
               "volsd", "relhigh", "rvol"]
+    # bar 的时刻位置: 09:25 集合竞价到 15:00 收盘归一到 [0, 1], 另加集合竞价标记。
+    # 窗口本身不带时刻信息, 各时段 alpha 结构不同 (09:30 档 IC 明显偏低)。
+    names += ["todpos", "isauction"]
     # 多日上下文: 8 根 30 分钟 bar 只有一天, 这些特征把 5/10/20 日窗口显式带进来。
     names += ["ret5d", "ret10d", "ret20d", "vol20d", "pos20d", "volr20",
               "amtr20", "hi20", "lo20", "skew20", "kurt20", "turn20"]
@@ -681,6 +684,9 @@ def _compute_features(bars):
     add("volsd", _prev_std(g, "close", 8) / c)
     add("relhigh", c / (g["close"].transform(lambda s: s.shift(1).rolling(8, min_periods=2).max()) + 1e-9))
     add("rvol", b["volume"] / (_prev_mean(g, "volume", 8) ** 2 + 1e-9))
+    tod = b["date"].dt.hour * 60 + b["date"].dt.minute
+    add("todpos", ((tod - 565) / (900 - 565)).clip(0, 1))
+    add("isauction", (tod == 565).astype(np.float32))
 
     # 多日上下文。30 分钟 bar 每天 9 根, 40/80/160 根约等于 5/10/20 日。
     pct = g["close"].pct_change()
