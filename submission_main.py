@@ -140,6 +140,21 @@ def validate_config(cfg):
             raise ValueError(f"config {key} 必须是正整数, 收到 {value!r}")
     if "tensor_fp16" in cfg and not isinstance(cfg["tensor_fp16"], bool):
         raise ValueError(f"config tensor_fp16 必须是布尔值, 收到 {cfg['tensor_fp16']!r}")
+    if "drop_section_times" in cfg:
+        drop = cfg["drop_section_times"]
+        if not isinstance(drop, (list, tuple)):
+            raise ValueError(f"config drop_section_times 必须是列表, 收到 {drop!r}")
+        for stamp in drop:
+            try:
+                datetime.strptime(str(stamp), "%H:%M")
+            except ValueError:
+                raise ValueError(f"config drop_section_times 含非法时刻 {stamp!r} "
+                                 f"(格式 HH:MM)") from None
+    if "smooth_w" in cfg:
+        value = cfg["smooth_w"]
+        if not isinstance(value, (int, float)) or isinstance(value, bool) \
+                or not 0.0 <= float(value) < 1.0:
+            raise ValueError(f"config smooth_w 必须在 [0, 1), 收到 {value!r}")
     if "patch_len" in cfg and int(cfg["patch_len"]) > int(cfg["seq_len"]):
         raise ValueError(f"config patch_len {cfg['patch_len']} 不能超过 "
                          f"seq_len {cfg['seq_len']}")
@@ -1688,6 +1703,24 @@ def fit_ensemble(accessor, targets, config, log=print):
     return models, metrics
 
 
+def train_val_indices(dates, sec_tidx, cfg):
+    """训练/验证截面下标: 验证集是 [val_start, val_end], 训练集是其余有效截面。
+
+    给了 train_data_end 时, > val_end 的截面也进训练集 (验证区间不变)。
+    drop_section_times 列出的时刻只从训练集剔除 (集合竞价的 09:30 档结构不同)。
+    """
+    val_start, val_end = cfg["val_start"], cfg["val_end"]
+    valid = np.isfinite(sec_tidx) & (sec_tidx >= int(cfg["seq_len"]) - 1)
+    dates = pd.to_datetime(pd.Series(dates)).reset_index(drop=True)
+    tr_mask = (dates < val_start) | (dates > val_end)
+    drop = cfg.get("drop_section_times") or []
+    if drop:
+        tr_mask &= ~dates.dt.strftime("%H:%M").isin([str(t) for t in drop])
+    tr = np.where(valid & tr_mask)[0]
+    va = np.where(valid & (dates >= val_start) & (dates <= val_end))[0]
+    return tr, va
+
+
 def train_and_save(datasources, config_path=None, checkpoint_path=None, log=print):
     """读 config、准备数据、调 fit_ensemble、写 checkpoint。训练循环只有一份。
 
@@ -1712,10 +1745,7 @@ def train_and_save(datasources, config_path=None, checkpoint_path=None, log=prin
     lb = dai.query(f"SELECT date, instrument, vwap_return FROM {vwap_table}",
                    filters={"date": [sd, data_end], "instrument": insts}).df()
     Y = make_targets(lb, sec, insts)
-    valid = np.isfinite(sec_tidx) & (sec_tidx >= cfg["seq_len"] - 1)
-    dates = sec["date"]
-    tr = np.where(valid & ((dates < val_start) | (dates > val_end)))[0]
-    va = np.where(valid & (dates >= val_start) & (dates <= val_end))[0]
+    tr, va = train_val_indices(sec["date"], sec_tidx, cfg)
     log(f"train sections {len(tr)} valid sections {len(va)}")
     tr_sub = tr[np.linspace(0, len(tr) - 1, 40).astype(int)] if len(tr) > 40 else tr
 
@@ -1779,6 +1809,15 @@ def predict_factor(datasources, start_date, end_date, checkpoint_path=MODEL_PATH
                 mt = torch.from_numpy(mk).to(dev).float()
                 preds.append(m(xt, mt).cpu().numpy().reshape(1, -1))
         scores[k] = rank_average(preds)[0]
+
+    # smooth_w > 0 时与上一截面的分数按 (1-w):w 混合, 用少许 IC 换换手。
+    # 隔夜那一对也照混 (与 jyc_eval 上测过的 global 变体同口径)。
+    smooth_w = float(cfg.get("smooth_w", 0.0))
+    if smooth_w > 0.0:
+        prev = scores[:-1]
+        cur = scores[1:]
+        both = np.isfinite(prev) & np.isfinite(cur)
+        scores[1:] = np.where(both, (1.0 - smooth_w) * cur + smooth_w * prev, cur)
 
     # 输出按股票池逐行展开; 张量里的截面只保留每个日期一行
     pool_dates = pd.to_datetime(pool["date"])
