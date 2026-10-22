@@ -9,7 +9,7 @@
   "w_to": 0.3,
   "epochs": 12,
   "steps": 600,
-  "ksec": 8,
+  "ksec": 4,
   "lr": 0.001,
   "seeds": [
     0,
