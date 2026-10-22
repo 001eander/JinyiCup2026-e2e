@@ -153,6 +153,43 @@ class FitEnsembleTest(unittest.TestCase):
             b = loaded[0](x, mkt).numpy()
         np.testing.assert_allclose(a, b, rtol=1e-2, atol=1e-3)
 
+    def test_tcn_and_ftt_archs_train_and_roundtrip(self):
+        feats, y, sections = _synthetic()
+
+        def accessor(i):
+            i = int(i)
+            lo = max(0, i - SEQ + 1)
+            window = np.zeros((SEQ, NAMES, N_FEAT), dtype=np.float32)
+            chunk = feats[lo:i + 1]
+            window[SEQ - len(chunk):] = chunk
+            return np.ascontiguousarray(window), None
+
+        targets = {"y": y, "sections": sections,
+                   "train": np.arange(SEQ - 1, 16), "val": np.arange(16, SECTIONS),
+                   "train_sub": np.arange(SEQ - 1, 16)}
+        base = {"seq_len": SEQ, "d_model": 8, "nhead": 2, "nlayers": 1, "dropout": 0.0,
+                "weight_decay": 1e-4, "w_mse": 1.0, "w_to": 0.3, "epochs": 1,
+                "steps": 2, "ksec": 2, "lr": 1e-3, "seeds": [0], "features": ["f0", "f1"]}
+        full_cfg = {"features": ["f0", "f1"], "seq_len": SEQ,
+                    "section_times": ["09:30", "10:00"]}
+        x = sm.torch.from_numpy(feats[:1].transpose(1, 0, 2))
+        for arch, cls in (("tcn", sm.TcnModel), ("ftt", sm.FttModel)):
+            cfg = dict(base, arch=arch)
+            models, metrics = sm.fit_ensemble(accessor, targets, cfg,
+                                              log=lambda *a, **k: None)
+            self.assertEqual(len(models), 1)
+            self.assertIsInstance(models[0], cls)
+            self.assertTrue(math.isfinite(metrics["val_ir"]))
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "m.json")
+                sm.save_checkpoint(models, path, full_cfg, metrics)
+                loaded, _ = sm.load_checkpoint(path, full_cfg)
+            self.assertIsInstance(loaded[0], cls)
+            with sm.torch.no_grad():
+                a = models[0](x).numpy()
+                b = loaded[0](x).numpy()
+            np.testing.assert_allclose(a, b, rtol=1e-2, atol=1e-3)
+
     def _tiny_models(self):
         seq = sm.SeqModel(n_feat=2, seq_len=2, d_model=8, nhead=2, nlayers=1,
                           dropout=0.0)

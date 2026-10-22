@@ -47,8 +47,8 @@ DATASOURCE_KEYS = ("bar30m", "bar1m", "instruments", "vwap")
 LEVELS = (1, 2, 3, 4, 5)
 
 # 时序编码器的可选结构; 缺省 transformer 是基线 SeqModel, patchtst 见 PatchTSTModel,
-# master 见 MasterModel。
-ARCHS = ("transformer", "patchtst", "master")
+# master 见 MasterModel, tcn 见 TcnModel, ftt 见 FttModel。
+ARCHS = ("transformer", "patchtst", "master", "tcn", "ftt")
 
 # 市场状态向量 m 的来源: 取这些特征在同一 bar 上的截面均值 (不做截面标准化),
 # 还原被横截面标准化抹掉的指数层面信息。MASTER 只用窗口最后一步的 m 做门控。
@@ -138,6 +138,8 @@ def validate_config(cfg):
         value = cfg[key]
         if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
             raise ValueError(f"config {key} 必须是正整数, 收到 {value!r}")
+    if "tensor_fp16" in cfg and not isinstance(cfg["tensor_fp16"], bool):
+        raise ValueError(f"config tensor_fp16 必须是布尔值, 收到 {cfg['tensor_fp16']!r}")
     if "patch_len" in cfg and int(cfg["patch_len"]) > int(cfg["seq_len"]):
         raise ValueError(f"config patch_len {cfg['patch_len']} 不能超过 "
                          f"seq_len {cfg['seq_len']}")
@@ -197,6 +199,14 @@ def validate_config(cfg):
     if val_end > train_end:
         raise ValueError(f"config val_end {cfg['val_end']!r} 超出数据区间末端 "
                          f"train_end {cfg['train_end']!r}")
+    if "train_data_end" in cfg:
+        train_data_end = _config_time(cfg["train_data_end"], "train_data_end")
+        if train_data_end < val_end:
+            raise ValueError(f"config train_data_end {cfg['train_data_end']!r} 早于 "
+                             f"val_end {cfg['val_end']!r}")
+        if train_data_end > train_end:
+            raise ValueError(f"config train_data_end {cfg['train_data_end']!r} 超出 "
+                             f"数据区间末端 train_end {cfg['train_end']!r}")
 
     sources = cfg["datasources"]
     if not isinstance(sources, dict):
@@ -800,6 +810,12 @@ def load_intraday_features(datasources, start, end, instruments, times):
 
 def _normalize_block(block):
     """按 bar 时点做横截面标准化, 只处理给定的行。"""
+    if block.dtype != np.float32:
+        # float16 张量: 统计量按 float32 算再写回, 避免 in-place 混合精度溢出。
+        tmp = block.astype(np.float32)
+        _normalize_block(tmp)
+        block[...] = tmp
+        return
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         mu = np.nanmean(block, axis=1, keepdims=True)
@@ -864,7 +880,10 @@ def build_tensor(datasources, sections, instruments, cfg, log=print):
                                 query_end.strftime("%Y-%m-%d %H:%M:%S"), cfg, log)
     log(f"bar 源 {source} times {len(times)} instruments {len(insts)} "
         f"区间 {query_start}~{query_end}")
-    X = np.full((len(times), len(insts), len(feats)), np.nan, dtype=np.float32)
+    # tensor_fp16 把特征张量存成 float16 以减半内存 (延长训练区间时 7GB -> 3.5GB);
+    # 截面标准化仍在 float32 副本上算, 写回时截断到 fp16 的精度对 ranking 无影响。
+    x_dtype = np.float16 if cfg.get("tensor_fp16") else np.float32
+    X = np.full((len(times), len(insts), len(feats)), np.nan, dtype=x_dtype)
     M = np.full((len(times), len(mfeats)), np.nan, dtype=np.float32)
     tpos = pd.Series(np.arange(len(times)), index=pd.Index(times))
     ipos = pd.Series(np.arange(len(insts)), index=pd.Index(insts))
@@ -1187,6 +1206,133 @@ class MasterModel(nn.Module):
         return out
 
 
+class _CausalConvBlock(nn.Module):
+    """因果膨胀卷积块: 左侧补 (k-1)*dilation 个零, 输出长度与输入相同。"""
+
+    def __init__(self, d_model, kernel, dilation, dropout):
+        super().__init__()
+        self.pad = (kernel - 1) * dilation
+        self.conv = nn.Conv1d(d_model, d_model, kernel, dilation=dilation)
+        self.norm = nn.GroupNorm(1, d_model)
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x):
+        # x: [batch, d_model, seq]
+        h = self.conv(torch.nn.functional.pad(x, (self.pad, 0)))
+        h = self.drop(torch.nn.functional.gelu(h))
+        return self.norm(x + h)
+
+
+class TcnModel(nn.Module):
+    """TCN 编码器: 沿 bar 轴堆 dilation=1,2,4,... 的因果卷积块, 再池化成票向量。
+
+    与 SeqModel 共享 pool/cross_layers/head, 差别只在时序混合靠卷积而非
+    attention。nlayers 是卷积块数; L=8 时 3 块 (dilation 1/2/4) 的感受野已覆盖
+    整个窗口。nhead 只用于 cross_layers 的票间 attention。
+    """
+
+    def __init__(self, n_feat, seq_len, d_model, nhead, nlayers, dropout,
+                 cross_layers=0, pool="mean"):
+        super().__init__()
+        self.cfg = dict(arch="tcn", n_feat=n_feat, seq_len=int(seq_len),
+                        d_model=int(d_model), nhead=int(nhead),
+                        nlayers=int(nlayers), dropout=float(dropout),
+                        cross_layers=int(cross_layers), pool=str(pool))
+        self.proj = nn.Conv1d(n_feat, d_model, 1)
+        self.blocks = nn.ModuleList(
+            _CausalConvBlock(d_model, kernel=3, dilation=2 ** i, dropout=dropout)
+            for i in range(int(nlayers)))
+        self.cross_layers = int(cross_layers)
+        if self.cross_layers:
+            cross_layer = nn.TransformerEncoderLayer(
+                d_model, nhead, d_model * 2, dropout,
+                batch_first=True, activation="gelu")
+            self.cross = nn.TransformerEncoder(cross_layer, self.cross_layers)
+        else:
+            self.cross = None
+        self.pool = str(pool)
+        if self.pool == "attn":
+            self.pool_score = nn.Linear(d_model, 1)
+        self.head = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, 1))
+
+    def forward(self, x, m=None):
+        # 布局与 SeqModel 相同: [股票, bar, 特征] 或 [section, 股票, bar, 特征]。
+        squeeze = x.dim() == 3
+        if squeeze:
+            x = x.unsqueeze(0)
+        b, n, l, f = x.shape
+        h = x.reshape(b * n, l, f).transpose(1, 2)
+        h = self.proj(h)
+        for block in self.blocks:
+            h = block(h)
+        h = h.transpose(1, 2)
+        if self.pool == "attn":
+            w = torch.softmax(self.pool_score(h), dim=1)
+            h = (h * w).sum(dim=1)
+        else:
+            h = h.mean(dim=1)
+        h = h.view(b, n, -1)
+        if self.cross is not None:
+            h = self.cross(h)
+        out = self.head(h).squeeze(-1)
+        if squeeze:
+            out = out.squeeze(0)
+        return out
+
+
+class FttModel(nn.Module):
+    """FT-Transformer: 末根 bar 的每个特征是一个 token, 显式学特征间交互。
+
+    feature tokenizer 是逐特征的线性映射 (标量 -> d_model 向量), 前缀一个 CLS
+    token 做聚合。只用最后一根 bar: 时序上下文已由 r8/ret5d 等 engineered
+    特征显式带入, 这个结构的目标是补足 SeqModel 输入投影之外的乘性交互。
+    seq_len 只决定推理切片长度, 结构本身不按时间展开。
+    """
+
+    def __init__(self, n_feat, seq_len, d_model, nhead, nlayers, dropout,
+                 cross_layers=0, pool="mean"):
+        super().__init__()
+        n_feat = int(n_feat)
+        self.cfg = dict(arch="ftt", n_feat=n_feat, seq_len=int(seq_len),
+                        d_model=int(d_model), nhead=int(nhead),
+                        nlayers=int(nlayers), dropout=float(dropout),
+                        cross_layers=int(cross_layers), pool=str(pool))
+        self.tok_w = nn.Parameter(torch.empty(n_feat, d_model).normal_(std=0.02))
+        self.tok_b = nn.Parameter(torch.zeros(n_feat, d_model))
+        self.cls = nn.Parameter(torch.zeros(1, 1, d_model))
+        self.fpos = nn.Parameter(torch.zeros(1, n_feat + 1, d_model))
+        layer = nn.TransformerEncoderLayer(d_model, nhead, d_model * 2, dropout,
+                                           batch_first=True, activation="gelu")
+        self.enc = nn.TransformerEncoder(layer, int(nlayers))
+        self.cross_layers = int(cross_layers)
+        if self.cross_layers:
+            cross_layer = nn.TransformerEncoderLayer(
+                d_model, nhead, d_model * 2, dropout,
+                batch_first=True, activation="gelu")
+            self.cross = nn.TransformerEncoder(cross_layer, self.cross_layers)
+        else:
+            self.cross = None
+        self.head = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, 1))
+
+    def forward(self, x, m=None):
+        # 布局与 SeqModel 相同; 只取窗口最后一根 bar 做 token 化。
+        squeeze = x.dim() == 3
+        if squeeze:
+            x = x.unsqueeze(0)
+        b, n, l, f = x.shape
+        last = x[:, :, -1, :].reshape(b * n, f)
+        h = last.unsqueeze(-1) * self.tok_w + self.tok_b
+        h = torch.cat([self.cls.expand(h.shape[0], -1, -1), h], dim=1) + self.fpos
+        h = self.enc(h)[:, 0]
+        h = h.view(b, n, -1)
+        if self.cross is not None:
+            h = self.cross(h)
+        out = self.head(h).squeeze(-1)
+        if squeeze:
+            out = out.squeeze(0)
+        return out
+
+
 def build_model(config, n_feat):
     """按 config["arch"] 造时序编码器; 缺省 transformer。几种结构共用一份超参键。"""
     arch = str(config.get("arch", "transformer"))
@@ -1203,6 +1349,9 @@ def build_model(config, n_feat):
         return MasterModel(market_feat=len(market_feature_names(config["features"])),
                            gate_beta=float(config.get("gate_beta", 2.0)),
                            cross_layers=cross_layers, **base)
+    if arch in ("tcn", "ftt"):
+        cls = {"tcn": TcnModel, "ftt": FttModel}[arch]
+        return cls(cross_layers=cross_layers, pool=pool, **base)
     if arch == "transformer":
         return SeqModel(cross_layers=cross_layers, pool=pool, **base)
     raise ValueError(f"未知 arch {arch!r}, 可选 {', '.join(ARCHS)}")
@@ -1264,6 +1413,10 @@ def load_checkpoint(path, config):
             m = PatchTSTModel(**mcfg)
         elif arch == "master":
             m = MasterModel(**mcfg)
+        elif arch == "tcn":
+            m = TcnModel(**mcfg)
+        elif arch == "ftt":
+            m = FttModel(**mcfg)
         else:
             raise ValueError(f"checkpoint {path} 含未知 arch {arch!r}")
         sd = {}
@@ -1429,7 +1582,8 @@ def fit_ensemble(accessor, targets, config, log=print):
     def get(i, train=False):
         window, market = accessor(int(i))
         x = np.ascontiguousarray(window).transpose(1, 0, 2)
-        xt = torch.from_numpy(np.ascontiguousarray(x)).to(dev)
+        # tensor_fp16 的张量在这里升回 float32; 已是 float32 时 .float() 是零拷贝。
+        xt = torch.from_numpy(np.ascontiguousarray(x)).to(dev).float()
         if train and feat_drop > 0:
             # 训练时随机把一部分特征置零; 特征是截面标准化后的值, 0 就是中性值。
             keep = (torch.rand_like(xt) >= feat_drop).to(xt.dtype)
@@ -1546,7 +1700,9 @@ def train_and_save(datasources, config_path=None, checkpoint_path=None, log=prin
     val_start, val_end = cfg["val_start"], cfg["val_end"]
     # 训练集是 < val_start 的截面, 验证集是 val_start..val_end;
     # 加载到 val_end 即可, train_end 只是数据区间上界, 不必把 2022-2024 全量装进张量。
-    data_end = pd.Timestamp(val_end).strftime("%Y-%m-%d %H:%M:%S")
+    # 给了 train_data_end 时把 > val_end 的截面也加进训练集: 验证区间不变,
+    # 模型选择不受后段数据污染。
+    data_end = str(cfg.get("train_data_end") or val_end)
     insts = sorted(section_frame(datasources, sd, data_end, cfg=cfg)["instrument"]
                    .unique().tolist())
     sec = (section_frame(datasources, sd, data_end, insts, cfg)
@@ -1557,8 +1713,9 @@ def train_and_save(datasources, config_path=None, checkpoint_path=None, log=prin
                    filters={"date": [sd, data_end], "instrument": insts}).df()
     Y = make_targets(lb, sec, insts)
     valid = np.isfinite(sec_tidx) & (sec_tidx >= cfg["seq_len"] - 1)
-    tr = np.where(valid & (sec["date"] < val_start))[0]
-    va = np.where(valid & (sec["date"] >= val_start) & (sec["date"] <= val_end))[0]
+    dates = sec["date"]
+    tr = np.where(valid & ((dates < val_start) | (dates > val_end)))[0]
+    va = np.where(valid & (dates >= val_start) & (dates <= val_end))[0]
     log(f"train sections {len(tr)} valid sections {len(va)}")
     tr_sub = tr[np.linspace(0, len(tr) - 1, 40).astype(int)] if len(tr) > 40 else tr
 
@@ -1617,9 +1774,9 @@ def predict_factor(datasources, start_date, end_date, checkpoint_path=MODEL_PATH
             preds = []
             for m, lm in zip(models, member_lens):
                 x = np.ascontiguousarray(X[t - lm + 1:t + 1].transpose(1, 0, 2))
-                xt = torch.from_numpy(x).to(dev)
+                xt = torch.from_numpy(x).to(dev).float()
                 mk = np.ascontiguousarray(MK[t - lm + 1:t + 1])
-                mt = torch.from_numpy(mk).to(dev)
+                mt = torch.from_numpy(mk).to(dev).float()
                 preds.append(m(xt, mt).cpu().numpy().reshape(1, -1))
         scores[k] = rank_average(preds)[0]
 
