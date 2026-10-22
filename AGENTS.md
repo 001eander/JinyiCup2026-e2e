@@ -17,3 +17,7 @@ Default vocabulary: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-
 ### Domain docs
 
 Single-context: root `GLOSSARY.md` + `docs/adr/`. See `docs/agents/domain.md`.
+
+### Experiment log
+
+Every model attempt and its results (local val metrics, public leaderboard scores, submission id) goes in `docs/note.md`. Record each trained or submitted variant there so later iterations can reuse the comparisons instead of re-running them.
