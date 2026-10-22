@@ -158,6 +158,10 @@ def validate_config(cfg):
         if not isinstance(value, (int, float)) or isinstance(value, bool) \
                 or not 0.0 <= float(value) < 1.0:
             raise ValueError(f"config smooth_w 必须在 [0, 1), 收到 {value!r}")
+    if "recency_half_life_days" in cfg:
+        value = cfg["recency_half_life_days"]
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0:
+            raise ValueError(f"config recency_half_life_days 必须为正数, 收到 {value!r}")
     if "patch_len" in cfg and int(cfg["patch_len"]) > int(cfg["seq_len"]):
         raise ValueError(f"config patch_len {cfg['patch_len']} 不能超过 "
                          f"seq_len {cfg['seq_len']}")
@@ -1628,6 +1632,19 @@ def fit_ensemble(accessor, targets, config, log=print):
         ic, ir = section_rank_ic(pred, y[secs], sections[secs])
         return ic, ir, turnover(pred)
 
+    # smooth_w > 0 时按平滑后的 val IR 选 epoch: 推理端会做同样的平滑,
+    # 选模型应与最终目标一致。日志里的 valIR 仍是未平滑口径, 便于和旧实验对齐。
+    smooth_w = float(config.get("smooth_w", 0.0))
+
+    def select_ir(pred, secs):
+        if smooth_w <= 0.0:
+            return report(pred, secs)[1]
+        r = cross_section_ranks(pred, min_names=1)
+        prev, cur = r[:-1], r[1:]
+        both = np.isfinite(prev) & np.isfinite(cur)
+        r[1:] = np.where(both, (1.0 - smooth_w) * cur + smooth_w * prev, cur)
+        return section_rank_ic(r, y[secs], sections[secs])[1]
+
     models = []
     for seed in config["seeds"]:
         torch.manual_seed(int(seed))
@@ -1647,13 +1664,21 @@ def fit_ensemble(accessor, targets, config, log=print):
         tr_sub_seed = (tr_seed[np.linspace(0, len(tr_seed) - 1, 40).astype(int)]
                        if len(tr_seed) > 40 else tr_seed)
         starts = np.arange(len(tr_seed) - ksec)
+        # recency_half_life_days: 采样起点按截面日期做指数衰减加权, 近期截面被采更多。
+        half_life = float(config.get("recency_half_life_days", 0.0))
+        start_p = None
+        if half_life > 0.0:
+            chunk_dates = pd.to_datetime(sections[tr_seed[:len(tr_seed) - ksec]])
+            age_days = (chunk_dates.max() - chunk_dates).days.to_numpy(dtype=np.float64)
+            w = 0.5 ** (age_days / half_life)
+            start_p = w / w.sum()
         best_ir, best_state = -9.0, None
         swa_states = []
         for ep in range(int(config["epochs"])):
             model.train()
             rng = np.random.default_rng(int(seed) * 100 + ep)
             pick = rng.choice(starts, size=min(int(config["steps"]), len(starts)),
-                              replace=False)
+                              replace=False, p=start_p)
             for st in pick:
                 chunk = tr_seed[st:st + ksec]
                 xs, mkts, rs, zs, masks = zip(*[get(i, True) for i in chunk])
@@ -1675,12 +1700,14 @@ def fit_ensemble(accessor, targets, config, log=print):
                 opt.zero_grad(); loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step(); sched.step()
-            ic, ir, to = report(predict(model, va), va)
+            pred_va = predict(model, va)
+            ic, ir, to = report(pred_va, va)
             tric, _, _ = report(predict(model, tr_sub_seed), tr_sub_seed)
+            ir_sel = select_ir(pred_va, va)
             log(f"seed {seed} epoch {ep + 1} trainIC {tric:.4f} valIC {ic:.4f} "
-                f"valIR {ir:.3f} turnover {to:.4f}")
-            if ir > best_ir:
-                best_ir = ir
+                f"valIR {ir:.3f} selIR {ir_sel:.3f} turnover {to:.4f}")
+            if ir_sel > best_ir:
+                best_ir = ir_sel
                 best_state = {k: v.detach().cpu().clone()
                               for k, v in model.state_dict().items()}
             if swa_epochs > 0 and ep >= int(config["epochs"]) - swa_epochs:
@@ -1691,10 +1718,13 @@ def fit_ensemble(accessor, targets, config, log=print):
             swa = {k: torch.stack([s[k] for s in swa_states]).mean(0)
                    for k in swa_states[0]}
             model.load_state_dict(swa)
-            ic, ir, to = report(predict(model, va), va)
-            log(f"seed {seed} swa valIC {ic:.4f} valIR {ir:.3f} turnover {to:.4f}")
-            if ir > best_ir:
-                best_ir = ir
+            pred_va = predict(model, va)
+            ic, ir, to = report(pred_va, va)
+            ir_sel = select_ir(pred_va, va)
+            log(f"seed {seed} swa valIC {ic:.4f} valIR {ir:.3f} selIR {ir_sel:.3f} "
+                f"turnover {to:.4f}")
+            if ir_sel > best_ir:
+                best_ir = ir_sel
                 best_state = swa
         if best_state is not None:
             model.load_state_dict(best_state)
