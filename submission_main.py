@@ -127,9 +127,8 @@ def validate_config(cfg):
         if not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0:
             raise ValueError(f"config gate_beta 必须为正数, 收到 {value!r}")
     if cfg.get("arch") == "master":
-        # master 的 nlayers 是票内时序层数, cross_layers 是票间 attention 层数。
-        if int(cfg["cross_layers"]) < 1:
-            raise ValueError("config arch=master 需要 cross_layers >= 1")
+        # master 的 nlayers 是票内时序层数, cross_layers 是票间 attention 层数;
+        # cross_layers=0 是去掉票间 attention 的消融, 不是 MASTER 本体。
         if not market_feature_names(cfg["features"]):
             raise ValueError("config arch=master 需要至少一个市场状态特征 "
                              f"({', '.join(MARKET_FEATURES)})")
