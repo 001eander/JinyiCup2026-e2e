@@ -51,7 +51,7 @@ class FitEnsembleTest(unittest.TestCase):
             window = np.zeros((SEQ, NAMES, N_FEAT), dtype=np.float32)
             chunk = feats[lo:i + 1]
             window[SEQ - len(chunk):] = chunk
-            return np.ascontiguousarray(window)
+            return np.ascontiguousarray(window), None
 
         targets = {"y": y, "sections": sections,
                    "train": np.arange(SEQ - 1, 16), "val": np.arange(16, SECTIONS),
@@ -79,7 +79,7 @@ class FitEnsembleTest(unittest.TestCase):
             window = np.zeros((SEQ, NAMES, N_FEAT), dtype=np.float32)
             chunk = feats[lo:i + 1]
             window[SEQ - len(chunk):] = chunk
-            return np.ascontiguousarray(window)
+            return np.ascontiguousarray(window), None
 
         targets = {"y": y, "sections": sections,
                    "train": np.arange(SEQ - 1, 16), "val": np.arange(16, SECTIONS),
@@ -107,6 +107,50 @@ class FitEnsembleTest(unittest.TestCase):
         with sm.torch.no_grad():
             a = models[0](x).numpy()
             b = loaded[0](x).numpy()
+        np.testing.assert_allclose(a, b, rtol=1e-2, atol=1e-3)
+
+    def test_master_arch_trains_and_roundtrips(self):
+        feats, y, sections = _synthetic()
+        market = np.random.default_rng(3).normal(size=(SECTIONS, 1)).astype(np.float32)
+
+        def accessor(i):
+            i = int(i)
+            lo = max(0, i - SEQ + 1)
+            window = np.zeros((SEQ, NAMES, N_FEAT), dtype=np.float32)
+            mkt = np.zeros((SEQ, 1), dtype=np.float32)
+            chunk = feats[lo:i + 1]
+            window[SEQ - len(chunk):] = chunk
+            mkt[SEQ - len(chunk):] = market[lo:i + 1]
+            return np.ascontiguousarray(window), np.ascontiguousarray(mkt)
+
+        targets = {"y": y, "sections": sections,
+                   "train": np.arange(SEQ - 1, 16), "val": np.arange(16, SECTIONS),
+                   "train_sub": np.arange(SEQ - 1, 16)}
+        cfg = {"arch": "master", "seq_len": SEQ, "d_model": 8, "nhead": 2,
+               "nlayers": 1, "cross_layers": 1, "gate_beta": 2.0, "dropout": 0.0,
+               "weight_decay": 1e-4, "w_mse": 1.0, "w_to": 0.3, "epochs": 1,
+               "steps": 2, "ksec": 2, "lr": 1e-3, "seeds": [0],
+               "features": ["ret1", "f0"]}
+
+        models, metrics = sm.fit_ensemble(accessor, targets, cfg, log=lambda *a, **k: None)
+
+        self.assertEqual(len(models), 1)
+        self.assertIsInstance(models[0], sm.MasterModel)
+        self.assertEqual(models[0].cfg["market_feat"], 1)
+        self.assertTrue(math.isfinite(metrics["val_ir"]))
+
+        full_cfg = {"features": ["ret1", "f0"], "seq_len": SEQ,
+                    "section_times": ["09:30", "10:00"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "m.json")
+            sm.save_checkpoint(models, path, full_cfg, metrics)
+            loaded, _ = sm.load_checkpoint(path, full_cfg)
+        self.assertIsInstance(loaded[0], sm.MasterModel)
+        x = sm.torch.from_numpy(feats[:1].transpose(1, 0, 2))
+        mkt = sm.torch.from_numpy(market[:1].reshape(1, 1, 1))
+        with sm.torch.no_grad():
+            a = models[0](x, mkt).numpy()
+            b = loaded[0](x, mkt).numpy()
         np.testing.assert_allclose(a, b, rtol=1e-2, atol=1e-3)
 
     def _tiny_models(self):

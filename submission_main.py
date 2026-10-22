@@ -12,6 +12,7 @@
 import base64
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -45,8 +46,14 @@ DATASOURCE_KEYS = ("bar30m", "bar1m", "instruments", "vwap")
 
 LEVELS = (1, 2, 3, 4, 5)
 
-# 时序编码器的可选结构; 缺省 transformer 是基线 SeqModel, patchtst 见 PatchTSTModel。
-ARCHS = ("transformer", "patchtst")
+# 时序编码器的可选结构; 缺省 transformer 是基线 SeqModel, patchtst 见 PatchTSTModel,
+# master 见 MasterModel。
+ARCHS = ("transformer", "patchtst", "master")
+
+# 市场状态向量 m 的来源: 取这些特征在同一 bar 上的截面均值 (不做截面标准化),
+# 还原被横截面标准化抹掉的指数层面信息。MASTER 只用窗口最后一步的 m 做门控。
+MARKET_FEATURES = ("ret1", "rday", "ret5d", "ret20d", "vol20d", "volr",
+                   "sprddev", "pos20d", "skew20")
 
 
 # 由 30 分钟 bar 之外的数据聚合出来的特征: 先由 _intraday_features 计算,
@@ -75,6 +82,12 @@ def feature_names():
 
 FEATURE_NAMES = feature_names()
 BASE_FEATURE_NAMES = tuple(n for n in FEATURE_NAMES if n not in _INTRADAY_FEATURES)
+
+
+def market_feature_names(features):
+    """config 特征清单里能当市场状态用的那些, 顺序固定。"""
+    chosen = set(features)
+    return [n for n in MARKET_FEATURES if n in chosen]
 
 
 def _config_time(value, name):
@@ -109,6 +122,17 @@ def validate_config(cfg):
         raise ValueError(f"config pool 必须是 mean 或 attn, 收到 {cfg['pool']!r}")
     if "arch" in cfg and cfg["arch"] not in ARCHS:
         raise ValueError(f"config arch 必须是 {' 或 '.join(ARCHS)}, 收到 {cfg['arch']!r}")
+    if "gate_beta" in cfg:
+        value = cfg["gate_beta"]
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0:
+            raise ValueError(f"config gate_beta 必须为正数, 收到 {value!r}")
+    if cfg.get("arch") == "master":
+        # master 的 nlayers 是票内时序层数, cross_layers 是票间 attention 层数。
+        if int(cfg["cross_layers"]) < 1:
+            raise ValueError("config arch=master 需要 cross_layers >= 1")
+        if not market_feature_names(cfg["features"]):
+            raise ValueError("config arch=master 需要至少一个市场状态特征 "
+                             f"({', '.join(MARKET_FEATURES)})")
     for key in ("patch_len", "patch_stride"):
         if key not in cfg:
             continue
@@ -825,8 +849,12 @@ def build_tensor(datasources, sections, instruments, cfg, log=print):
     按日历年分块加载 (每块带 buffer_days 回看), 写入一次性分配的内存张量,
     只对当年写入的行做横截面标准化。张量全部在内存里, 也不留模块级状态。
     特征清单、截面时刻和 buffer_days 全部来自 cfg。
+
+    另外返回市场状态矩阵 [bar 时点, 市场特征], 是 market_feature_names 这些
+    特征在同一 bar 上的截面均值, 取标准化之前的原始值。MASTER 的门控读它。
     """
     feats = list(cfg["features"])
+    mfeats = market_feature_names(feats)
     buffer_days = int(cfg["buffer_days"])
     insts = [str(x) for x in instruments]
     sec_dates = pd.to_datetime(pd.Series(sections["date"]).reset_index(drop=True))
@@ -838,6 +866,7 @@ def build_tensor(datasources, sections, instruments, cfg, log=print):
     log(f"bar 源 {source} times {len(times)} instruments {len(insts)} "
         f"区间 {query_start}~{query_end}")
     X = np.full((len(times), len(insts), len(feats)), np.nan, dtype=np.float32)
+    M = np.full((len(times), len(mfeats)), np.nan, dtype=np.float32)
     tpos = pd.Series(np.arange(len(times)), index=pd.Index(times))
     ipos = pd.Series(np.arange(len(insts)), index=pd.Index(insts))
     used_sources = []
@@ -879,6 +908,15 @@ def build_tensor(datasources, sections, instruments, cfg, log=print):
         vals = feat[feats].to_numpy(dtype=np.float32)
         if len(r):
             X[r, c, :] = vals[ok]
+        if mfeats:
+            # 截面均值在标准化之前算; 某只票该特征为 NaN 时跳过它, 不影响其他票。
+            mkt = feat.groupby("date", sort=False)[mfeats].mean()
+            stamps = np.asarray(mkt.index, dtype="datetime64[ns]")
+            mrow = np.searchsorted(times, stamps)
+            if mrow.max(initial=-1) >= len(times) or not np.array_equal(times[mrow], stamps):
+                raise ValueError("市场状态向量的 bar 时点不在 bar 源里")
+            M[mrow] = mkt.to_numpy(dtype=np.float32)
+            del mkt
         del feat, vals
         lo = int(np.searchsorted(times, _ns(core_start), side="left"))
         hi = int(np.searchsorted(times, _ns(core_end), side="right"))
@@ -888,7 +926,7 @@ def build_tensor(datasources, sections, instruments, cfg, log=print):
     log(f"load_bars 实际源 {','.join(used_sources) or '<无>'}")
     sec_tidx = np.searchsorted(times, sec_dates.to_numpy().astype("datetime64[ns]"),
                                side="right") - 1
-    return X, times, sec_tidx
+    return X, times, sec_tidx, M
 
 
 def make_targets(label, sections, instruments):
@@ -954,8 +992,9 @@ class SeqModel(nn.Module):
             self.pool_score = nn.Linear(d_model, 1)
         self.head = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, 1))
 
-    def forward(self, x):
+    def forward(self, x, m=None):
         # 训练/推理传进来的布局是 [股票, bar, 特征] 或 [section, 股票, bar, 特征]。
+        # m 是市场状态, 只有 arch=master 用; 其余结构为了同一条集成通路接受它。
         squeeze = x.dim() == 3
         if squeeze:
             x = x.unsqueeze(0)
@@ -1015,7 +1054,7 @@ class PatchTSTModel(nn.Module):
             self.pool_score = nn.Linear(d_model, 1)
         self.head = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, 1))
 
-    def forward(self, x):
+    def forward(self, x, m=None):
         # 布局与 SeqModel 相同: [股票, bar, 特征] 或 [section, 股票, bar, 特征]。
         squeeze = x.dim() == 3
         if squeeze:
@@ -1040,20 +1079,133 @@ class PatchTSTModel(nn.Module):
         return out
 
 
+def _sinusoidal_pe(seq_len, d_model):
+    """MASTER 用的固定正弦位置编码 [seq_len, d_model]。"""
+    seq_len, d_model = int(seq_len), int(d_model)
+    pos = torch.arange(seq_len, dtype=torch.float32).unsqueeze(1)
+    div = torch.exp(torch.arange(0, d_model, 2, dtype=torch.float32)
+                    * (-math.log(10000.0) / d_model))
+    pe = torch.zeros(seq_len, d_model)
+    pe[:, 0::2] = torch.sin(pos * div)
+    pe[:, 1::2] = torch.cos(pos * div[:pe[:, 1::2].shape[1]])
+    return pe
+
+
+class _AttnBlock(nn.Module):
+    """MASTER 的一层 attention: pre-LayerNorm 残差, 再接一层 ReLU FFN。
+
+    时间轴和股票轴只差 scale: 官方在股票轴上除以 sqrt(d_model/nhead), 时间轴
+    上不除。qkv 之后没有输出投影, 与官方实现一致。
+    """
+
+    def __init__(self, d_model, nhead, dropout, scale):
+        super().__init__()
+        self.nhead = int(nhead)
+        self.scale = float(scale)
+        self.dropout = float(dropout)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.norm_in = nn.LayerNorm(d_model, eps=1e-5)
+        self.norm_ffn = nn.LayerNorm(d_model, eps=1e-5)
+        self.ffn = nn.Sequential(nn.Linear(d_model, d_model), nn.ReLU(),
+                                 nn.Dropout(dropout), nn.Linear(d_model, d_model),
+                                 nn.Dropout(dropout))
+
+    def forward(self, x):
+        b, l, d = x.shape
+        head_dim = d // self.nhead
+        q, k, v = self.qkv(self.norm_in(x)).split(d, dim=-1)
+        q, k, v = (t.view(b, l, self.nhead, head_dim).transpose(1, 2)
+                   for t in (q, k, v))
+        # 股票轴上 key 有整个股票池那么多, 用融合 kernel 免掉显式的 [股票, 股票] 矩阵。
+        a = torch.nn.functional.scaled_dot_product_attention(
+            q, k, v, scale=self.scale,
+            dropout_p=self.dropout if self.training else 0.0)
+        h = self.norm_ffn(x + a.transpose(1, 2).reshape(b, l, d))
+        return h + self.ffn(h)
+
+
+class MasterModel(nn.Module):
+    """MASTER (AAAI 2024): 市场门控 + 票内时序 attention + 同时刻票间 attention。
+
+    与官方实现只差输入布局 (这里多一维 section batch) 和 m 的来源: 官方用指数
+    行情造 63 维市场状态, 这里用 MARKET_FEATURES 的截面均值。门控只作用在输入
+    特征上, 与官方一致; 三个子模块的先后次序也照官方: 票内 -> 票间 -> 末步聚合。
+    """
+
+    def __init__(self, n_feat, seq_len, d_model, nhead, nlayers, dropout,
+                 market_feat, gate_beta, cross_layers):
+        super().__init__()
+        n_feat = int(n_feat)
+        market_feat = int(market_feat)
+        self.cfg = dict(arch="master", n_feat=n_feat, seq_len=int(seq_len),
+                        d_model=int(d_model), nhead=int(nhead),
+                        nlayers=int(nlayers), dropout=float(dropout),
+                        market_feat=market_feat, gate_beta=float(gate_beta),
+                        cross_layers=int(cross_layers))
+        self.gate_beta = float(gate_beta)
+        self.gate = nn.Linear(market_feat, n_feat)
+        self.proj = nn.Linear(n_feat, d_model)
+        self.register_buffer("pe", _sinusoidal_pe(seq_len, d_model))
+        self.time_attn = nn.ModuleList(
+            _AttnBlock(d_model, nhead, dropout, scale=1.0)
+            for _ in range(int(nlayers)))
+        self.stock_attn = nn.ModuleList(
+            _AttnBlock(d_model, nhead, dropout, scale=(int(d_model) // int(nhead)) ** -0.5)
+            for _ in range(int(cross_layers)))
+        self.temp_query = nn.Linear(d_model, d_model, bias=False)
+        self.head = nn.Linear(d_model, 1)
+
+    def forward(self, x, m=None):
+        # 布局 [section, 股票, bar, 特征]; m 是 [section, bar, 市场特征]。
+        # 未分批时 x 是 [股票, bar, 特征], m 是 [bar, 市场特征]。
+        squeeze = x.dim() == 3
+        if squeeze:
+            x = x.unsqueeze(0)
+            if m is not None and m.dim() == 2:
+                m = m.unsqueeze(0)
+        b, n, l, f = x.shape
+        if m is None:
+            # 没有市场状态时门控退化成恒等缩放。
+            alpha = x.new_ones(b, f)
+        else:
+            g = torch.nan_to_num(m[:, -1].reshape(b, -1))
+            alpha = f * torch.softmax(self.gate(g) / self.gate_beta, dim=-1)
+        h = self.proj(x * alpha.view(b, 1, 1, f)) + self.pe[:l]
+        h = h.reshape(b * n, l, -1)
+        for block in self.time_attn:
+            h = block(h)
+        # 票间 attention: 同一时刻的股票互为 token, 时间轴并进 batch。
+        h = h.reshape(b, n, l, -1).permute(0, 2, 1, 3).reshape(b * l, n, -1)
+        for block in self.stock_attn:
+            h = block(h)
+        h = h.reshape(b, l, n, -1).permute(0, 2, 1, 3)
+        # 末步的向量当 query, 对窗口内自己的所有时刻做 attention 聚合。
+        q = self.temp_query(h[:, :, -1:, :])
+        lam = torch.softmax((h * q).sum(-1), dim=-1)
+        out = self.head((lam.unsqueeze(-1) * h).sum(2)).squeeze(-1)
+        if squeeze:
+            out = out.squeeze(0)
+        return out
+
+
 def build_model(config, n_feat):
-    """按 config["arch"] 造时序编码器; 缺省 transformer。两种结构共用一份超参键。"""
+    """按 config["arch"] 造时序编码器; 缺省 transformer。几种结构共用一份超参键。"""
     arch = str(config.get("arch", "transformer"))
-    common = dict(n_feat=n_feat, seq_len=int(config["seq_len"]),
-                  d_model=int(config["d_model"]), nhead=int(config["nhead"]),
-                  nlayers=int(config["nlayers"]), dropout=float(config["dropout"]),
-                  cross_layers=int(config.get("cross_layers", 0)),
-                  pool=str(config.get("pool", "mean")))
+    base = dict(n_feat=n_feat, seq_len=int(config["seq_len"]),
+                d_model=int(config["d_model"]), nhead=int(config["nhead"]),
+                nlayers=int(config["nlayers"]), dropout=float(config["dropout"]))
+    cross_layers = int(config.get("cross_layers", 0))
+    pool = str(config.get("pool", "mean"))
     if arch == "patchtst":
         return PatchTSTModel(patch_len=int(config.get("patch_len", 8)),
                              patch_stride=int(config.get("patch_stride", 8)),
-                             **common)
+                             cross_layers=cross_layers, pool=pool, **base)
+    if arch == "master":
+        return MasterModel(market_feat=len(market_feature_names(config["features"])),
+                           gate_beta=float(config.get("gate_beta", 2.0)),
+                           cross_layers=cross_layers, **base)
     if arch == "transformer":
-        return SeqModel(**common)
+        return SeqModel(cross_layers=cross_layers, pool=pool, **base)
     raise ValueError(f"未知 arch {arch!r}, 可选 {', '.join(ARCHS)}")
 
 
@@ -1111,6 +1263,8 @@ def load_checkpoint(path, config):
             m = SeqModel(**mcfg)
         elif arch == "patchtst":
             m = PatchTSTModel(**mcfg)
+        elif arch == "master":
+            m = MasterModel(**mcfg)
         else:
             raise ValueError(f"checkpoint {path} 含未知 arch {arch!r}")
         sd = {}
@@ -1247,8 +1401,8 @@ def rank_average(preds, min_names=1):
 def fit_ensemble(accessor, targets, config, log=print):
     """训练集成模型的唯一实现。
 
-    accessor(i) 返回第 i 个 section 的 [L, 股票, 特征] float32 窗口, 本函数不
-    关心数据从哪里来。targets 是
+    accessor(i) 返回第 i 个 section 的 ([L, 股票, 特征], [L, 市场特征]) 两份 float32
+    窗口; 第二项可以为 None。本函数不关心数据从哪里来。targets 是
     {"y": [S, 股票], "sections": [S], "train": idx, "val": idx, "train_sub": idx}。
 
     损失、种子循环、按验证集 IC_IR 保留 best epoch、rank 平均集成都在这里。
@@ -1274,23 +1428,26 @@ def fit_ensemble(accessor, targets, config, log=print):
     Yz = cross_section_zscores(y)
 
     def get(i, train=False):
-        x = np.ascontiguousarray(accessor(int(i))).transpose(1, 0, 2)
+        window, market = accessor(int(i))
+        x = np.ascontiguousarray(window).transpose(1, 0, 2)
         xt = torch.from_numpy(np.ascontiguousarray(x)).to(dev)
         if train and feat_drop > 0:
             # 训练时随机把一部分特征置零; 特征是截面标准化后的值, 0 就是中性值。
             keep = (torch.rand_like(xt) >= feat_drop).to(xt.dtype)
             xt = xt * keep
+        mt = None if market is None else torch.from_numpy(
+            np.ascontiguousarray(np.asarray(market, dtype=np.float32))).to(dev)
         r = torch.from_numpy(np.ascontiguousarray(Yr[int(i)])).to(dev)
         z = torch.from_numpy(np.ascontiguousarray(Yz[int(i)])).to(dev)
-        return xt, torch.nan_to_num(r), torch.nan_to_num(z), torch.isfinite(r)
+        return xt, mt, torch.nan_to_num(r), torch.nan_to_num(z), torch.isfinite(r)
 
     def predict(model, secs):
         model.eval()
         preds = []
         with torch.no_grad():
             for i in secs:
-                x, _, _, _ = get(i)
-                preds.append(model(x).cpu().numpy())
+                x, mt, _, _, _ = get(i)
+                preds.append(model(x, mt).cpu().numpy())
         return np.stack(preds)
 
     def report(pred, secs):
@@ -1325,21 +1482,22 @@ def fit_ensemble(accessor, targets, config, log=print):
                               replace=False)
             for st in pick:
                 chunk = tr_seed[st:st + ksec]
-                xs, rs, zs, ms = zip(*[get(i, True) for i in chunk])
+                xs, mkts, rs, zs, masks = zip(*[get(i, True) for i in chunk])
                 xs = torch.stack(xs); rs = torch.stack(rs)
-                zs = torch.stack(zs); ms = torch.stack(ms)
-                pred = model(xs)
-                pc = pred - (pred * ms).sum(1, keepdim=True) / ms.sum(1, keepdim=True).clamp(min=1)
-                yc = rs - (rs * ms).sum(1, keepdim=True) / ms.sum(1, keepdim=True).clamp(min=1)
-                num = (pc * yc * ms).sum(1)
-                den = (pc.pow(2) * ms).sum(1).sqrt() * (yc.pow(2) * ms).sum(1).sqrt() + 1e-6
+                zs = torch.stack(zs); masks = torch.stack(masks)
+                mk = None if mkts[0] is None else torch.stack(mkts)
+                pred = model(xs, mk)
+                pc = pred - (pred * masks).sum(1, keepdim=True) / masks.sum(1, keepdim=True).clamp(min=1)
+                yc = rs - (rs * masks).sum(1, keepdim=True) / masks.sum(1, keepdim=True).clamp(min=1)
+                num = (pc * yc * masks).sum(1)
+                den = (pc.pow(2) * masks).sum(1).sqrt() * (yc.pow(2) * masks).sum(1).sqrt() + 1e-6
                 loss = (1 - num / den).mean() + float(config["w_mse"]) * (
-                    ((pred - zs) ** 2 * ms).sum() / ms.sum().clamp(min=1))
+                    ((pred - zs) ** 2 * masks).sum() / masks.sum().clamp(min=1))
                 if float(config["w_to"]) > 0 and ksec > 1:
                     scale = pred.std(1, keepdim=True).clamp(min=1e-6)
                     loss = loss + float(config["w_to"]) * (
-                        ((pred[1:] - pred[:-1]).abs() * ms[1:] / scale[1:]).sum()
-                        / ms[1:].sum().clamp(min=1))
+                        ((pred[1:] - pred[:-1]).abs() * masks[1:] / scale[1:]).sum()
+                        / masks[1:].sum().clamp(min=1))
                 opt.zero_grad(); loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step(); sched.step()
@@ -1394,7 +1552,7 @@ def train_and_save(datasources, config_path=None, checkpoint_path=None, log=prin
                    .unique().tolist())
     sec = (section_frame(datasources, sd, data_end, insts, cfg)
            .drop_duplicates("date").reset_index(drop=True))
-    X, _times, sec_tidx = build_tensor(datasources, sec, insts, cfg, log=log)
+    X, _times, sec_tidx, MK = build_tensor(datasources, sec, insts, cfg, log=log)
     vwap_table = resolve_table(datasources, cfg["datasources"]["vwap"], required=True)
     lb = dai.query(f"SELECT date, instrument, vwap_return FROM {vwap_table}",
                    filters={"date": [sd, data_end], "instrument": insts}).df()
@@ -1408,9 +1566,10 @@ def train_and_save(datasources, config_path=None, checkpoint_path=None, log=prin
     seq_len = int(cfg["seq_len"])
 
     def accessor(i):
-        """第 i 个 section 的 [L, 股票, 特征] 窗口; fit_ensemble 不关心数据来源。"""
+        """第 i 个 section 的 ([L, 股票, 特征], [L, 市场特征]) 窗口。"""
         t = int(sec_tidx[i])
-        return np.ascontiguousarray(X[t - seq_len + 1:t + 1])
+        return (np.ascontiguousarray(X[t - seq_len + 1:t + 1]),
+                np.ascontiguousarray(MK[t - seq_len + 1:t + 1]))
 
     targets = {"y": Y, "sections": sec["date"].to_numpy(),
                "train": tr, "val": va, "train_sub": tr_sub}
@@ -1440,7 +1599,7 @@ def predict_factor(datasources, start_date, end_date, checkpoint_path=MODEL_PATH
     insts = sorted(pool["instrument"].unique().tolist())
     pool = section_frame(datasources, start_date, end_date, insts, cfg)
     sec = pool.drop_duplicates("date").reset_index(drop=True)
-    X, _times, sec_tidx = build_tensor(datasources, sec, insts, cfg, log=log)
+    X, _times, sec_tidx, MK = build_tensor(datasources, sec, insts, cfg, log=log)
     # 集成成员的窗口长度可以不同 (如 v3 的 8 根与 patchtst 的 40 根混编);
     # 张量按 config seq_len (成员中的最大值) 构建, 每个成员只切自己那段。
     L = int(cfg["seq_len"])
@@ -1460,7 +1619,9 @@ def predict_factor(datasources, start_date, end_date, checkpoint_path=MODEL_PATH
             for m, lm in zip(models, member_lens):
                 x = np.ascontiguousarray(X[t - lm + 1:t + 1].transpose(1, 0, 2))
                 xt = torch.from_numpy(x).to(dev)
-                preds.append(m(xt).cpu().numpy().reshape(1, -1))
+                mk = np.ascontiguousarray(MK[t - lm + 1:t + 1])
+                mt = torch.from_numpy(mk).to(dev)
+                preds.append(m(xt, mt).cpu().numpy().reshape(1, -1))
         scores[k] = rank_average(preds)[0]
 
     # 输出按股票池逐行展开; 张量里的截面只保留每个日期一行
