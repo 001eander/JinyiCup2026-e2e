@@ -109,6 +109,35 @@ class FitEnsembleTest(unittest.TestCase):
             b = loaded[0](x).numpy()
         np.testing.assert_allclose(a, b, rtol=1e-2, atol=1e-3)
 
+    def _tiny_models(self):
+        seq = sm.SeqModel(n_feat=2, seq_len=2, d_model=8, nhead=2, nlayers=1,
+                          dropout=0.0)
+        pat = sm.PatchTSTModel(n_feat=2, seq_len=4, d_model=8, nhead=2, nlayers=1,
+                               dropout=0.0, patch_len=2, patch_stride=2)
+        return seq, pat
+
+    def test_mixed_arch_checkpoint_roundtrips(self):
+        seq, pat = self._tiny_models()
+        cfg = {"features": ["f0", "f1"], "seq_len": 4,
+               "section_times": ["09:30", "10:00"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "m.json")
+            sm.save_checkpoint([seq, pat], path, cfg, {})
+            loaded, _ = sm.load_checkpoint(path, cfg)
+        self.assertEqual([type(m) for m in loaded], [sm.SeqModel, sm.PatchTSTModel])
+        self.assertEqual([int(m.cfg["seq_len"]) for m in loaded], [2, 4])
+
+    def test_member_seq_len_over_config_raises(self):
+        seq, pat = self._tiny_models()
+        cfg = {"features": ["f0", "f1"], "seq_len": 3,
+               "section_times": ["09:30", "10:00"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "m.json")
+            sm.save_checkpoint([seq, pat], path, cfg, {})
+            with self.assertRaises(ValueError) as ctx:
+                sm.load_checkpoint(path, cfg)
+        self.assertIn("seq_len", str(ctx.exception))
+
 
 TRAINING_TOKENS = ("for ep", "for epoch", "loss.backward", "AdamW",
                    "clip_grad_norm_", "CosineAnnealingLR")

@@ -1125,6 +1125,12 @@ def load_checkpoint(path, config):
         m.load_state_dict(sd)
         m.eval()
         models.append(m)
+    over = [int(m.cfg["seq_len"]) for m in models
+            if int(m.cfg["seq_len"]) > int(config["seq_len"])]
+    if over:
+        raise ValueError(f"checkpoint {path} 含窗口长度 {over} 超过 config "
+                         f"seq_len {config['seq_len']} 的成员; 推理张量按 config "
+                         f"seq_len 构建, 装不下更长的窗口")
     return models, payload
 
 
@@ -1435,7 +1441,10 @@ def predict_factor(datasources, start_date, end_date, checkpoint_path=MODEL_PATH
     pool = section_frame(datasources, start_date, end_date, insts, cfg)
     sec = pool.drop_duplicates("date").reset_index(drop=True)
     X, _times, sec_tidx = build_tensor(datasources, sec, insts, cfg, log=log)
+    # 集成成员的窗口长度可以不同 (如 v3 的 8 根与 patchtst 的 40 根混编);
+    # 张量按 config seq_len (成员中的最大值) 构建, 每个成员只切自己那段。
     L = int(cfg["seq_len"])
+    member_lens = [int(m.cfg["seq_len"]) for m in models]
     dates = pd.to_datetime(sec["date"])
     uniq = pd.Index(dates.unique())
     valid = np.isfinite(sec_tidx) & (sec_tidx >= L - 1)
@@ -1446,10 +1455,12 @@ def predict_factor(datasources, start_date, end_date, checkpoint_path=MODEL_PATH
         m.to(dev).eval()
     for k in np.where(valid)[0]:
         t = int(sec_tidx[k])
-        x = np.ascontiguousarray(X[t - L + 1:t + 1].transpose(1, 0, 2))
-        xt = torch.from_numpy(x).to(dev)
         with torch.no_grad():
-            preds = [m(xt).cpu().numpy().reshape(1, -1) for m in models]
+            preds = []
+            for m, lm in zip(models, member_lens):
+                x = np.ascontiguousarray(X[t - lm + 1:t + 1].transpose(1, 0, 2))
+                xt = torch.from_numpy(x).to(dev)
+                preds.append(m(xt).cpu().numpy().reshape(1, -1))
         scores[k] = rank_average(preds)[0]
 
     # 输出按股票池逐行展开; 张量里的截面只保留每个日期一行
