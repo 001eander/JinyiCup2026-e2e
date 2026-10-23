@@ -20,4 +20,4 @@ Single-context: root `GLOSSARY.md` + `docs/adr/`. See `docs/agents/domain.md`.
 
 ### Experiment log
 
-Every model attempt and its results (local val metrics, public leaderboard scores, submission id) goes in `docs/note.md`. Record each trained or submitted variant there so later iterations can reuse the comparisons instead of re-running them.
+Take notes in `docs/note.md` for every experiment or iteration. Every model attempt and its results (local val metrics, public leaderboard scores, submission id) goes in `docs/note.md`. Record each trained or submitted variant there so later iterations can reuse the comparisons instead of re-running them.
