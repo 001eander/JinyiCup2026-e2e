@@ -223,6 +223,18 @@ class FitEnsembleTest(unittest.TestCase):
                 sm.load_checkpoint(path, cfg)
         self.assertIn("seq_len", str(ctx.exception))
 
+    def test_member_n_feat_over_config_raises(self):
+        seq = sm.SeqModel(n_feat=3, seq_len=2, d_model=8, nhead=2, nlayers=1,
+                          dropout=0.0)
+        cfg = {"features": ["f0", "f1"], "seq_len": 2,
+               "section_times": ["09:30", "10:00"]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "m.json")
+            sm.save_checkpoint([seq], path, cfg, {})
+            with self.assertRaises(ValueError) as ctx:
+                sm.load_checkpoint(path, cfg)
+        self.assertIn("n_feat", str(ctx.exception))
+
 
 TRAINING_TOKENS = ("for ep", "for epoch", "loss.backward", "AdamW",
                    "clip_grad_norm_", "CosineAnnealingLR")

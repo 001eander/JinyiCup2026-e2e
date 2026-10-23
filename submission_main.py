@@ -1748,6 +1748,12 @@ def load_checkpoint(path, config):
         raise ValueError(f"checkpoint {path} 含窗口长度 {over} 超过 config "
                          f"seq_len {config['seq_len']} 的成员; 推理张量按 config "
                          f"seq_len 构建, 装不下更长的窗口")
+    overf = [int(m.cfg["n_feat"]) for m in models
+             if int(m.cfg["n_feat"]) > len(config["features"])]
+    if overf:
+        raise ValueError(f"checkpoint {path} 含特征数 {overf} 超过 config "
+                         f"features {len(config['features'])} 的成员; 推理按特征前缀切片, "
+                         f"装不下更多特征的成员")
     return models, payload
 
 
@@ -2114,8 +2120,11 @@ def predict_factor(datasources, start_date, end_date, checkpoint_path=MODEL_PATH
     X, _times, sec_tidx, MK = build_tensor(datasources, sec, insts, cfg, log=log)
     # 集成成员的窗口长度可以不同 (如 v3 的 8 根与 patchtst 的 40 根混编);
     # 张量按 config seq_len (成员中的最大值) 构建, 每个成员只切自己那段。
+    # 特征数同理: 成员的特征清单必须是 config features 的前缀 (如 84 特征成员
+    # 与 92 特征的 m1 成员混编), 按成员 n_feat 切前缀。
     L = int(cfg["seq_len"])
     member_lens = [int(m.cfg["seq_len"]) for m in models]
+    member_feats = [int(m.cfg["n_feat"]) for m in models]
     dates = pd.to_datetime(sec["date"])
     uniq = pd.Index(dates.unique())
     valid = np.isfinite(sec_tidx) & (sec_tidx >= L - 1)
@@ -2128,8 +2137,8 @@ def predict_factor(datasources, start_date, end_date, checkpoint_path=MODEL_PATH
         t = int(sec_tidx[k])
         with torch.no_grad():
             preds = []
-            for m, lm in zip(models, member_lens):
-                x = np.ascontiguousarray(X[t - lm + 1:t + 1].transpose(1, 0, 2))
+            for m, lm, nf in zip(models, member_lens, member_feats):
+                x = np.ascontiguousarray(X[t - lm + 1:t + 1, :, :nf].transpose(1, 0, 2))
                 xt = torch.from_numpy(x).to(dev).float()
                 mk = np.ascontiguousarray(MK[t - lm + 1:t + 1])
                 mt = torch.from_numpy(mk).to(dev).float()
