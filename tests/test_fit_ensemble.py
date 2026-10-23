@@ -172,8 +172,12 @@ class FitEnsembleTest(unittest.TestCase):
                 "steps": 2, "ksec": 2, "lr": 1e-3, "seeds": [0], "features": ["f0", "f1"]}
         full_cfg = {"features": ["f0", "f1"], "seq_len": SEQ,
                     "section_times": ["09:30", "10:00"]}
-        x = sm.torch.from_numpy(feats[:1].transpose(1, 0, 2))
-        for arch, cls in (("tcn", sm.TcnModel), ("ftt", sm.FttModel)):
+        # 推理时成员的窗口总是按自己的 seq_len 切片; 这里也喂满 SEQ 根 bar,
+        # itransformer 的 Linear(seq_len) 嵌入不允许更短的窗口。
+        x = sm.torch.from_numpy(feats[:SEQ].transpose(1, 0, 2))
+        for arch, cls in (("tcn", sm.TcnModel), ("ftt", sm.FttModel),
+                          ("itransformer", sm.ITransformerModel),
+                          ("tsmixer", sm.TSMixerModel)):
             cfg = dict(base, arch=arch)
             models, metrics = sm.fit_ensemble(accessor, targets, cfg,
                                               log=lambda *a, **k: None)

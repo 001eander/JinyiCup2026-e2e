@@ -48,7 +48,7 @@ LEVELS = (1, 2, 3, 4, 5)
 
 # 时序编码器的可选结构; 缺省 transformer 是基线 SeqModel, patchtst 见 PatchTSTModel,
 # master 见 MasterModel, tcn 见 TcnModel, ftt 见 FttModel。
-ARCHS = ("transformer", "patchtst", "master", "tcn", "ftt")
+ARCHS = ("transformer", "patchtst", "master", "tcn", "ftt", "itransformer", "tsmixer")
 
 # 市场状态向量 m 的来源: 取这些特征在同一 bar 上的截面均值 (不做截面标准化),
 # 还原被横截面标准化抹掉的指数层面信息。MASTER 只用窗口最后一步的 m 做门控。
@@ -61,6 +61,12 @@ MARKET_FEATURES = ("ret1", "rday", "ret5d", "ret20d", "vol20d", "volr",
 _INTRADAY_FEATURES = (
     "rv5", "dd5", "mom5", "conc5", "ofi5", "sprd5", "depth5", "trd5",
     "vwap5", "last5", "vrat5", "trend5", "first5", "range5",
+)
+
+# 1 分钟 bar 聚合成 30 分钟 bar 的微观结构特征, 由 _micro1m_features 计算,
+# 合并路径与 _INTRADAY_FEATURES 相同。
+_MICRO1M_FEATURES = (
+    "m1ofi", "m1ofistd", "m1svr", "m1impact", "m1rskew", "m1upvr", "m1vend", "m1amtacc",
 )
 
 
@@ -80,11 +86,14 @@ def feature_names():
               "amtr20", "hi20", "lo20", "skew20", "kurt20", "turn20"]
     # 5 分钟 bar 聚合出的日内路径特征, 需要平台注入 bar5m。
     names += list(_INTRADAY_FEATURES)
+    # 1 分钟 bar 聚合出的微观结构特征, 需要平台注入 bar1m。
+    names += list(_MICRO1M_FEATURES)
     return names
 
 
 FEATURE_NAMES = feature_names()
-BASE_FEATURE_NAMES = tuple(n for n in FEATURE_NAMES if n not in _INTRADAY_FEATURES)
+BASE_FEATURE_NAMES = tuple(n for n in FEATURE_NAMES
+                           if n not in _INTRADAY_FEATURES and n not in _MICRO1M_FEATURES)
 
 
 def market_feature_names(features):
@@ -162,6 +171,13 @@ def validate_config(cfg):
         value = cfg["recency_half_life_days"]
         if not isinstance(value, (int, float)) or isinstance(value, bool) or value <= 0:
             raise ValueError(f"config recency_half_life_days 必须为正数, 收到 {value!r}")
+    if "resid_styles" in cfg:
+        styles = cfg["resid_styles"]
+        if not isinstance(styles, (list, tuple)) or not styles:
+            raise ValueError(f"config resid_styles 必须是非空列表, 收到 {styles!r}")
+        bad = [s for s in styles if s not in cfg["features"]]
+        if bad:
+            raise ValueError(f"config resid_styles 含特征清单外的项: {', '.join(map(str, bad))}")
     if "patch_len" in cfg and int(cfg["patch_len"]) > int(cfg["seq_len"]):
         raise ValueError(f"config patch_len {cfg['patch_len']} 不能超过 "
                          f"seq_len {cfg['seq_len']}")
@@ -797,6 +813,102 @@ def _intraday_features(raw, times):
     return out[["date", "instrument"] + list(_INTRADAY_FEATURES)]
 
 
+_MICRO1M_COLS = (
+    ["date", "instrument", "close", "volume", "amount"]
+    + [f"bid_volume{i}" for i in LEVELS] + [f"ask_volume{i}" for i in LEVELS]
+)
+
+
+def _micro1m_features(raw, times):
+    """1 分钟 bar 聚合成每个 30 分钟 bar 的微观结构特征。
+
+    映射规则与 _intraday_features 相同: 每根 1 分钟 bar 归到 >= 它的最近 30 分钟
+    时点, 间隔超过 30 分钟的丢弃。返回 date, instrument 加 _MICRO1M_FEATURES。
+    """
+    if raw is None or len(raw) == 0:
+        return None
+    keep = [c for c in _MICRO1M_COLS if c in raw.columns]
+    raw = raw.loc[:, keep].copy()
+    raw = raw.sort_values(["instrument", "date"], kind="mergesort").reset_index(drop=True)
+    stamps = raw["date"].to_numpy().astype("datetime64[ns]")
+    t = np.asarray(times, dtype="datetime64[ns]")
+    idx = np.searchsorted(t, stamps, side="left")
+    ok = idx < len(t)
+    mapped = np.full(len(raw), np.datetime64("NaT"), dtype="datetime64[ns]")
+    mapped[ok] = t[idx[ok]]
+    gap = mapped - stamps
+    ok = ok & (gap >= np.timedelta64(0, "m")) & (gap <= np.timedelta64(30, "m"))
+    if not ok.any():
+        return None
+    raw = raw.loc[ok].copy()
+    raw["date"] = mapped[ok]
+    raw["instrument"] = raw["instrument"].astype(str)
+
+    bidv = raw[[f"bid_volume{i}" for i in LEVELS]].sum(axis=1)
+    askv = raw[[f"ask_volume{i}" for i in LEVELS]].sum(axis=1)
+    raw["ofi"] = (bidv - askv) / (bidv + askv + 1e-9)
+    # 1 分钟收盘对上一根 1 分钟收盘 (同票全天连续); 30 分钟边界的跳空归到后一根,
+    # 对该 bar 的影响最多一根, 截面标准化后无害。
+    raw["ret"] = raw.groupby("instrument", sort=False)["close"].pct_change()
+    raw["svol"] = np.sign(raw["ret"].fillna(0.0)) * raw["volume"]
+    raw["imp"] = raw["ret"].abs() / (np.sqrt(raw["amount"]) + 1e-9)
+    raw["upvol"] = raw["volume"].where(raw["ret"] > 0, 0.0)
+    # 每根 30 分钟 bar 内的分钟序号, 用于成交量加权平均时刻
+    raw["min_idx"] = raw.groupby(["date", "instrument"], sort=False).cumcount()
+
+    g = raw.groupby(["date", "instrument"], sort=False, observed=True)
+    vol_sum = g["volume"].sum().replace(0, np.nan)
+    out = pd.DataFrame({
+        "m1ofi": g["ofi"].mean(),
+        "m1ofistd": g["ofi"].std(),
+        "m1svr": g["svol"].sum() / vol_sum,
+        "m1impact": g["imp"].mean(),
+        "m1rskew": g["ret"].skew(),
+        "m1upvr": g["upvol"].sum() / vol_sum,
+        "m1vend": g.apply(lambda d: d.loc[d["min_idx"] >= d["min_idx"].max() - 4, "volume"].sum(),
+                          include_groups=False) / vol_sum,
+        "m1amtacc": g.apply(lambda d: (d["min_idx"] * d["volume"]).sum(),
+                            include_groups=False) / vol_sum / g["min_idx"].max().replace(0, np.nan),
+    }).reset_index()
+    out["instrument"] = out["instrument"].astype(str)
+    return out[["date", "instrument"] + list(_MICRO1M_FEATURES)]
+
+
+def load_micro1m_features(datasources, start, end, instruments, times):
+    """按月读取 1 分钟 bar 并聚合成 30 分钟微观结构特征。
+
+    平台注入的 bar1m 不存在时返回 None, 占位特征保持 NaN (标准化后按 0 处理)。
+    只查 m1 特征用到的列, 把单月查询控制在约七百万行。
+    """
+    table = resolve_table(datasources, "bar1m")
+    if not table:
+        return None
+    insts = [str(x) for x in instruments]
+    start_ts, end_ts = pd.Timestamp(start), pd.Timestamp(end)
+    cursor = start_ts.normalize().replace(day=1)
+    frames = []
+    while cursor <= end_ts:
+        nxt = cursor + pd.offsets.MonthBegin(1)
+        chunk_end = min(nxt - pd.Timedelta(seconds=1), end_ts)
+        try:
+            raw = dai.query(
+                f"SELECT {', '.join(_MICRO1M_COLS)} FROM {table}",
+                filters={"date": [cursor.strftime("%Y-%m-%d %H:%M:%S"),
+                                  chunk_end.strftime("%Y-%m-%d %H:%M:%S")],
+                         "instrument": insts}).df()
+        except Exception as exc:  # noqa: BLE001
+            print(f"[warn] 1 分钟表 {table} 查询失败({exc!r}), 跳过微观结构特征", flush=True)
+            return None
+        if len(raw):
+            part = _micro1m_features(raw, times)
+            if part is not None:
+                frames.append(part)
+        cursor = nxt
+    if not frames:
+        return None
+    return pd.concat(frames, ignore_index=True)
+
+
 def load_intraday_features(datasources, start, end, instruments, times):
     """按月读取 5 分钟 bar 并聚合成 30 分钟日内特征。
 
@@ -938,6 +1050,12 @@ def build_tensor(datasources, sections, instruments, cfg, log=print):
                 drop = [n for n in _INTRADAY_FEATURES if n in feat.columns]
                 feat = feat.drop(columns=drop)
                 feat = feat.merge(intra, on=["date", "instrument"], how="left")
+        if any(n in _MICRO1M_FEATURES for n in feats):
+            micro = load_micro1m_features(datasources, load_start, core_end, insts, times)
+            if micro is not None:
+                drop = [n for n in _MICRO1M_FEATURES if n in feat.columns]
+                feat = feat.drop(columns=drop)
+                feat = feat.merge(micro, on=["date", "instrument"], how="left")
         for name in feats:
             if name not in feat.columns:
                 feat[name] = np.float32(np.nan)
@@ -1002,6 +1120,40 @@ def peak_rss_gib():
     if not sys.platform.startswith("linux"):
         return float("nan")
     return float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) / (1024.0 ** 2)
+
+
+def section_style_matrix(X, sec_tidx, cfg):
+    """每个截面在窗口末根 bar 上的代理风格矩阵 [S, 股票, len(resid_styles)]。
+
+    特征是截面标准化后的值, 对线性回归等价。无resid_styles 时返回 None。
+    """
+    styles = cfg.get("resid_styles")
+    if not styles:
+        return None
+    fpos = [list(cfg["features"]).index(s) for s in styles]
+    S = np.full((len(sec_tidx), X.shape[1], len(styles)), np.nan, dtype=np.float32)
+    ok = np.isfinite(sec_tidx) & (sec_tidx >= 0)
+    idx = sec_tidx[ok].astype(int)
+    S[ok] = X[idx][:, :, fpos].astype(np.float32)
+    return S
+
+
+def style_residualize(y, style_mat, min_names=60):
+    """逐截面把标签对代理风格做 OLS 残差化, 对齐平台的风格剔除口径。
+
+    有效票少于 min_names 的截面保持原值。返回同形状残差标签。
+    """
+    y = np.asarray(y, dtype=np.float64)
+    out = y.copy()
+    for i in range(y.shape[0]):
+        s = style_mat[i]
+        ok = np.isfinite(y[i]) & np.all(np.isfinite(s), axis=1)
+        if ok.sum() < min_names:
+            continue
+        Xs = np.column_stack([np.ones(int(ok.sum())), s[ok].astype(np.float64)])
+        beta, *_ = np.linalg.lstsq(Xs, y[i][ok], rcond=None)
+        out[i, ok] = y[i][ok] - Xs @ beta
+    return out
 
 
 # ==== 5. 模型 ====
@@ -1358,6 +1510,133 @@ class FttModel(nn.Module):
         return out
 
 
+class ITransformerModel(nn.Module):
+    """iTransformer: 每个特征是一个 token, token 内容是该特征在整个窗口上的序列。
+
+    与 FTT 的差别: FTT 的 token 只是末根 bar 的标量, 这里嵌入整条窗口序列,
+    attention 在特征间做 (iTransformer 原作的 inverted 维度)。tokens 数 = n_feat,
+    激活显存与 FTT 同级, 需要 ksec 4。
+    """
+
+    def __init__(self, n_feat, seq_len, d_model, nhead, nlayers, dropout,
+                 cross_layers=0, pool="mean"):
+        super().__init__()
+        n_feat = int(n_feat)
+        self.cfg = dict(arch="itransformer", n_feat=n_feat, seq_len=int(seq_len),
+                        d_model=int(d_model), nhead=int(nhead),
+                        nlayers=int(nlayers), dropout=float(dropout),
+                        cross_layers=int(cross_layers), pool=str(pool))
+        self.proj = nn.Linear(int(seq_len), d_model)
+        self.tok_emb = nn.Parameter(torch.zeros(1, n_feat, d_model))
+        layer = nn.TransformerEncoderLayer(d_model, nhead, d_model * 2, dropout,
+                                           batch_first=True, activation="gelu")
+        self.enc = nn.TransformerEncoder(layer, int(nlayers))
+        self.cross_layers = int(cross_layers)
+        if self.cross_layers:
+            cross_layer = nn.TransformerEncoderLayer(
+                d_model, nhead, d_model * 2, dropout,
+                batch_first=True, activation="gelu")
+            self.cross = nn.TransformerEncoder(cross_layer, self.cross_layers)
+        else:
+            self.cross = None
+        self.pool = str(pool)
+        if self.pool == "attn":
+            self.pool_score = nn.Linear(d_model, 1)
+        self.head = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, 1))
+
+    def forward(self, x, m=None):
+        # 布局 [股票, bar, 特征] 或 [section, 股票, bar, 特征]。
+        squeeze = x.dim() == 3
+        if squeeze:
+            x = x.unsqueeze(0)
+        b, n, l, f = x.shape
+        h = x.reshape(b * n, l, f).transpose(1, 2)
+        h = self.proj(h) + self.tok_emb
+        h = self.enc(h)
+        if self.pool == "attn":
+            w = torch.softmax(self.pool_score(h), dim=1)
+            h = (h * w).sum(dim=1)
+        else:
+            h = h.mean(dim=1)
+        h = h.view(b, n, -1)
+        if self.cross is not None:
+            h = self.cross(h)
+        out = self.head(h).squeeze(-1)
+        if squeeze:
+            out = out.squeeze(0)
+        return out
+
+
+class _MixerBlock(nn.Module):
+    """TSMixer 的一块: 先沿时间轴 MLP, 再沿特征轴 MLP, 各带 pre-LN 残差。"""
+
+    def __init__(self, seq_len, n_feat, dropout):
+        super().__init__()
+        self.norm_t = nn.LayerNorm(n_feat)
+        self.time_fc = nn.Linear(seq_len, seq_len)
+        self.norm_f = nn.LayerNorm(n_feat)
+        self.feat_fc = nn.Sequential(nn.Linear(n_feat, n_feat), nn.GELU(),
+                                     nn.Dropout(dropout), nn.Linear(n_feat, n_feat))
+        self.drop = nn.Dropout(dropout)
+
+    def forward(self, x):
+        # x: [batch, seq, feat]
+        h = self.norm_t(x).transpose(1, 2)
+        h = self.drop(torch.nn.functional.gelu(self.time_fc(h))).transpose(1, 2)
+        x = x + h
+        return x + self.feat_fc(self.norm_f(x))
+
+
+class TSMixerModel(nn.Module):
+    """TSMixer: 纯 MLP 的时间-通道交替混合, 无 attention, 显存开销小。"""
+
+    def __init__(self, n_feat, seq_len, d_model, nhead, nlayers, dropout,
+                 cross_layers=0, pool="mean"):
+        super().__init__()
+        self.cfg = dict(arch="tsmixer", n_feat=n_feat, seq_len=int(seq_len),
+                        d_model=int(d_model), nhead=int(nhead),
+                        nlayers=int(nlayers), dropout=float(dropout),
+                        cross_layers=int(cross_layers), pool=str(pool))
+        self.blocks = nn.ModuleList(
+            _MixerBlock(int(seq_len), n_feat, dropout) for _ in range(int(nlayers)))
+        self.cross_layers = int(cross_layers)
+        if self.cross_layers:
+            cross_layer = nn.TransformerEncoderLayer(
+                d_model, nhead, d_model * 2, dropout,
+                batch_first=True, activation="gelu")
+            self.cross = nn.TransformerEncoder(cross_layer, self.cross_layers)
+        else:
+            self.cross = None
+        self.pool = str(pool)
+        self.head_in = n_feat
+        if self.pool == "attn":
+            self.pool_score = nn.Linear(n_feat, 1)
+        self.head = nn.Sequential(nn.LayerNorm(n_feat), nn.Linear(n_feat, 1))
+
+    def forward(self, x, m=None):
+        # 布局 [股票, bar, 特征] 或 [section, 股票, bar, 特征]。
+        # mixer 直接在特征维上工作, 不投影到 d_model; d_model 只留给 cross 层使用。
+        squeeze = x.dim() == 3
+        if squeeze:
+            x = x.unsqueeze(0)
+        b, n, l, f = x.shape
+        h = x.reshape(b * n, l, f)
+        for block in self.blocks:
+            h = block(h)
+        if self.pool == "attn":
+            w = torch.softmax(self.pool_score(h), dim=1)
+            h = (h * w).sum(dim=1)
+        else:
+            h = h.mean(dim=1)
+        h = h.view(b, n, -1)
+        if self.cross is not None:
+            h = self.cross(h)
+        out = self.head(h).squeeze(-1)
+        if squeeze:
+            out = out.squeeze(0)
+        return out
+
+
 def build_model(config, n_feat):
     """按 config["arch"] 造时序编码器; 缺省 transformer。几种结构共用一份超参键。"""
     arch = str(config.get("arch", "transformer"))
@@ -1376,6 +1655,9 @@ def build_model(config, n_feat):
                            cross_layers=cross_layers, **base)
     if arch in ("tcn", "ftt"):
         cls = {"tcn": TcnModel, "ftt": FttModel}[arch]
+        return cls(cross_layers=cross_layers, pool=pool, **base)
+    if arch in ("itransformer", "tsmixer"):
+        cls = {"itransformer": ITransformerModel, "tsmixer": TSMixerModel}[arch]
         return cls(cross_layers=cross_layers, pool=pool, **base)
     if arch == "transformer":
         return SeqModel(cross_layers=cross_layers, pool=pool, **base)
@@ -1442,6 +1724,10 @@ def load_checkpoint(path, config):
             m = TcnModel(**mcfg)
         elif arch == "ftt":
             m = FttModel(**mcfg)
+        elif arch == "itransformer":
+            m = ITransformerModel(**mcfg)
+        elif arch == "tsmixer":
+            m = TSMixerModel(**mcfg)
         else:
             raise ValueError(f"checkpoint {path} 含未知 arch {arch!r}")
         sd = {}
@@ -1781,6 +2067,10 @@ def train_and_save(datasources, config_path=None, checkpoint_path=None, log=prin
     lb = dai.query(f"SELECT date, instrument, vwap_return FROM {vwap_table}",
                    filters={"date": [sd, data_end], "instrument": insts}).df()
     Y = make_targets(lb, sec, insts)
+    # resid_styles: 标签先对代理风格做截面残差化, 训练目标与平台的风格剔除口径对齐。
+    style_mat = section_style_matrix(X, sec_tidx, cfg)
+    if style_mat is not None:
+        Y = style_residualize(Y, style_mat)
     tr, va = train_val_indices(sec["date"], sec_tidx, cfg)
     log(f"train sections {len(tr)} valid sections {len(va)}")
     tr_sub = tr[np.linspace(0, len(tr) - 1, 40).astype(int)] if len(tr) > 40 else tr
