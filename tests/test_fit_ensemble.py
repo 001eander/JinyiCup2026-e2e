@@ -233,7 +233,7 @@ class FitEnsembleTest(unittest.TestCase):
             sm.save_checkpoint([seq], path, cfg, {})
             with self.assertRaises(ValueError) as ctx:
                 sm.load_checkpoint(path, cfg)
-        self.assertIn("n_feat", str(ctx.exception))
+        self.assertIn("特征数", str(ctx.exception))
 
 
 TRAINING_TOKENS = ("for ep", "for epoch", "loss.backward", "AdamW",
