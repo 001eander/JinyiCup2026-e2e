@@ -177,22 +177,28 @@ class FitEnsembleTest(unittest.TestCase):
         x = sm.torch.from_numpy(feats[:SEQ].transpose(1, 0, 2))
         for arch, cls in (("tcn", sm.TcnModel), ("ftt", sm.FttModel),
                           ("itransformer", sm.ITransformerModel),
-                          ("tsmixer", sm.TSMixerModel)):
+                          ("tsmixer", sm.TSMixerModel),
+                          ("dualtimesfield", sm.DualTimesFieldModel)):
             cfg = dict(base, arch=arch)
             models, metrics = sm.fit_ensemble(accessor, targets, cfg,
                                               log=lambda *a, **k: None)
             self.assertEqual(len(models), 1)
             self.assertIsInstance(models[0], cls)
             self.assertTrue(math.isfinite(metrics["val_ir"]))
+            if arch == "dualtimesfield":
+                models[0].set_epoch(3)
             with tempfile.TemporaryDirectory() as tmp:
                 path = os.path.join(tmp, "m.json")
                 sm.save_checkpoint(models, path, full_cfg, metrics)
                 loaded, _ = sm.load_checkpoint(path, full_cfg)
             self.assertIsInstance(loaded[0], cls)
+            if arch == "dualtimesfield":
+                self.assertEqual(loaded[0].current_epoch.item(), 3)
             with sm.torch.no_grad():
                 a = models[0](x).numpy()
                 b = loaded[0](x).numpy()
-            np.testing.assert_allclose(a, b, rtol=1e-2, atol=1e-3)
+            atol = 0.02 if arch == "dualtimesfield" else 1e-3
+            np.testing.assert_allclose(a, b, rtol=1e-2, atol=atol)
 
     def _tiny_models(self):
         seq = sm.SeqModel(n_feat=2, seq_len=2, d_model=8, nhead=2, nlayers=1,

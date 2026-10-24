@@ -46,9 +46,9 @@ DATASOURCE_KEYS = ("bar30m", "bar1m", "instruments", "vwap")
 
 LEVELS = (1, 2, 3, 4, 5)
 
-# 时序编码器的可选结构; 缺省 transformer 是基线 SeqModel, patchtst 见 PatchTSTModel,
-# master 见 MasterModel, tcn 见 TcnModel, ftt 见 FttModel。
-ARCHS = ("transformer", "patchtst", "master", "tcn", "ftt", "itransformer", "tsmixer")
+# 时序编码器的可选结构; 缺省 transformer 是基线 SeqModel, 其余由各 Model 类实现。
+ARCHS = ("transformer", "patchtst", "master", "tcn", "ftt", "itransformer", "tsmixer",
+         "dualtimesfield")
 
 # 市场状态向量 m 的来源: 取这些特征在同一 bar 上的截面均值 (不做截面标准化),
 # 还原被横截面标准化抹掉的指数层面信息。MASTER 只用窗口最后一步的 m 做门控。
@@ -144,12 +144,16 @@ def validate_config(cfg):
         if not market_feature_names(cfg["features"]):
             raise ValueError("config arch=master 需要至少一个市场状态特征 "
                              f"({', '.join(MARKET_FEATURES)})")
-    for key in ("patch_len", "patch_stride"):
+    for key in ("patch_len", "patch_stride", "num_frequencies", "num_atoms"):
         if key not in cfg:
             continue
         value = cfg[key]
         if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
             raise ValueError(f"config {key} 必须是正整数, 收到 {value!r}")
+    for key in ("freq_cutoff", "sigma_base"):
+        if key in cfg and (not isinstance(cfg[key], (int, float))
+                           or isinstance(cfg[key], bool) or cfg[key] <= 0):
+            raise ValueError(f"config {key} 必须为正数, 收到 {cfg[key]!r}")
     if "tensor_fp16" in cfg and not isinstance(cfg["tensor_fp16"], bool):
         raise ValueError(f"config tensor_fp16 必须是布尔值, 收到 {cfg['tensor_fp16']!r}")
     if "drop_section_times" in cfg:
@@ -1637,6 +1641,145 @@ class TSMixerModel(nn.Module):
         return out
 
 
+class _DualFourierFeatures(nn.Module):
+    def __init__(self, num_frequencies, freq_cutoff):
+        super().__init__()
+        self.freq_cutoff = float(freq_cutoff)
+        self.B = nn.Parameter(torch.linspace(0.5, 2.0, int(num_frequencies)))
+
+    def forward(self, t):
+        freqs = torch.sigmoid(self.B) * self.freq_cutoff
+        angles = 2 * np.pi * t.unsqueeze(-1) * freqs.view(1, 1, -1)
+        return torch.cat([torch.cos(angles), torch.sin(angles)], dim=-1)
+
+
+class _ContinuousTimeField(nn.Module):
+    def __init__(self, n_feat, num_frequencies, hidden_dim, freq_cutoff):
+        super().__init__()
+        self.fourier_features = _DualFourierFeatures(num_frequencies, freq_cutoff)
+        self.data_encoder = nn.Sequential(
+            nn.Linear(n_feat, hidden_dim), nn.GELU(), nn.Linear(hidden_dim, hidden_dim))
+        self.time_encoder = nn.Sequential(
+            nn.Linear(num_frequencies * 2, hidden_dim), nn.GELU())
+        self.fusion = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim), nn.GELU(),
+            nn.Linear(hidden_dim, n_feat))
+
+    def forward(self, x, t):
+        x_fft = torch.fft.rfft(x, dim=1)
+        n_freqs = x_fft.shape[1]
+        cutoff = max(1, n_freqs // 8)
+        mask = torch.zeros(n_freqs, device=x.device, dtype=x_fft.dtype)
+        mask[:cutoff] = 1.0
+        taper = torch.linspace(1, 0, min(cutoff, n_freqs - cutoff),
+                               device=x.device, dtype=x_fft.dtype)
+        mask[cutoff:cutoff + len(taper)] = taper
+        x_low = torch.fft.irfft(x_fft * mask.view(1, -1, 1), n=x.shape[1], dim=1)
+        h_t = self.time_encoder(self.fourier_features(t))
+        h_x = self.data_encoder(x_low)
+        return self.fusion(torch.cat([h_t, h_x], dim=-1))
+
+
+class _DiscreteGeometricField(nn.Module):
+    def __init__(self, n_feat, num_atoms, hidden_dim):
+        super().__init__()
+        self.num_atoms = int(num_atoms)
+        self.tau = nn.Parameter(torch.linspace(0.05, 0.95, num_atoms))
+        self.log_sigma = nn.Parameter(torch.zeros(num_atoms))
+        self.omega = nn.Parameter(torch.linspace(10, 100, num_atoms))
+        self.phi = nn.Parameter(torch.zeros(num_atoms))
+        self.encoder = nn.Sequential(
+            nn.Linear(n_feat, hidden_dim), nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim), nn.GELU())
+        self.amplitude_head = nn.Linear(hidden_dim, num_atoms * n_feat)
+        self.gate_head = nn.Linear(hidden_dim, num_atoms)
+        self.residual_net = nn.Sequential(
+            nn.Linear(n_feat, hidden_dim), nn.GELU(), nn.Linear(hidden_dim, n_feat))
+
+    def forward(self, x, t, sigma_addition):
+        h = self.encoder(x).mean(dim=1)
+        amplitude = self.amplitude_head(h).view(x.shape[0], self.num_atoms, x.shape[-1])
+        gate = torch.sigmoid(self.gate_head(h) * 5).unsqueeze(-1)
+        amplitude = amplitude * gate
+        te = t.unsqueeze(-1)
+        tau = self.tau.view(1, 1, -1)
+        sigma = torch.nn.functional.softplus(self.log_sigma).view(1, 1, -1) + 0.02 + sigma_addition
+        omega = torch.nn.functional.softplus(self.omega).view(1, 1, -1)
+        basis = torch.exp(-((te - tau) ** 2) / (2 * sigma ** 2)) * torch.cos(
+            omega * (te - tau) + self.phi.view(1, 1, -1))
+        return torch.einsum("btk,bkd->btd", basis, amplitude) + self.residual_net(x)
+
+
+class DualTimesFieldModel(nn.Module):
+    """DualTimesField 双场编码器, 由截面收益目标直接监督。"""
+
+    def __init__(self, n_feat, seq_len, d_model, nhead, nlayers, dropout,
+                 cross_layers=0, pool="mean", num_frequencies=16, num_atoms=16,
+                 freq_cutoff=10.0, sigma_base=0.05, total_epochs=20):
+        super().__init__()
+        n_feat = int(n_feat)
+        self.cfg = dict(arch="dualtimesfield", n_feat=n_feat, seq_len=int(seq_len),
+                        d_model=int(d_model), nhead=int(nhead), nlayers=int(nlayers),
+                        dropout=float(dropout), cross_layers=int(cross_layers), pool=str(pool),
+                        num_frequencies=int(num_frequencies), num_atoms=int(num_atoms),
+                        freq_cutoff=float(freq_cutoff), sigma_base=float(sigma_base),
+                        total_epochs=int(total_epochs))
+        self.ctf = _ContinuousTimeField(n_feat, int(num_frequencies), int(d_model),
+                                        float(freq_cutoff))
+        self.dgf = _DiscreteGeometricField(n_feat, int(num_atoms), int(d_model))
+        self.sigma_base = float(sigma_base)
+        self.total_epochs = int(total_epochs)
+        self.warmup_epochs = int(self.total_epochs * 0.3)
+        self.register_buffer("current_epoch", torch.zeros((), dtype=torch.float32))
+        self.cross_layers = int(cross_layers)
+        if self.cross_layers:
+            cross_layer = nn.TransformerEncoderLayer(
+                d_model, nhead, d_model * 2, dropout,
+                batch_first=True, activation="gelu")
+            self.cross = nn.TransformerEncoder(cross_layer, self.cross_layers)
+            self.cross_proj = nn.Linear(n_feat, d_model)
+        else:
+            self.cross = None
+        self.pool = str(pool)
+        if self.pool == "attn":
+            self.pool_score = nn.Linear(n_feat, 1)
+        self.drop = nn.Dropout(float(dropout))
+        head_in = int(d_model) if self.cross_layers else n_feat
+        self.head = nn.Sequential(nn.LayerNorm(head_in), nn.Linear(head_in, 1))
+
+    def set_epoch(self, epoch):
+        self.current_epoch.fill_(float(epoch))
+
+    def forward(self, x, m=None):
+        squeeze = x.dim() == 3
+        if squeeze:
+            x = x.unsqueeze(0)
+        b, n, l, f = x.shape
+        h = x.reshape(b * n, l, f)
+        t = torch.linspace(0, 1, l, device=x.device, dtype=x.dtype).expand(b * n, -1)
+        ctf = self.ctf(h, t)
+        epoch = float(self.current_epoch.item())
+        if epoch < self.warmup_epochs:
+            eta = 1.0
+        else:
+            progress = (epoch - self.warmup_epochs) / max(
+                self.total_epochs - self.warmup_epochs, 1)
+            eta = 0.5 * (1 + math.cos(math.pi * progress))
+        h = ctf + self.dgf(h - ctf, t, eta * self.sigma_base)
+        if self.pool == "attn":
+            w = torch.softmax(self.pool_score(h), dim=1)
+            h = (h * w).sum(dim=1)
+        else:
+            h = h.mean(dim=1)
+        h = self.drop(h).view(b, n, -1)
+        if self.cross is not None:
+            h = self.cross(self.cross_proj(h))
+        out = self.head(h).squeeze(-1)
+        if squeeze:
+            out = out.squeeze(0)
+        return out
+
+
 def build_model(config, n_feat):
     """按 config["arch"] 造时序编码器; 缺省 transformer。几种结构共用一份超参键。"""
     arch = str(config.get("arch", "transformer"))
@@ -1659,6 +1802,14 @@ def build_model(config, n_feat):
     if arch in ("itransformer", "tsmixer"):
         cls = {"itransformer": ITransformerModel, "tsmixer": TSMixerModel}[arch]
         return cls(cross_layers=cross_layers, pool=pool, **base)
+    if arch == "dualtimesfield":
+        return DualTimesFieldModel(
+            cross_layers=cross_layers, pool=pool,
+            num_frequencies=int(config.get("num_frequencies", 16)),
+            num_atoms=int(config.get("num_atoms", 16)),
+            freq_cutoff=float(config.get("freq_cutoff", 10.0)),
+            sigma_base=float(config.get("sigma_base", 0.05)),
+            total_epochs=int(config["epochs"]), **base)
     if arch == "transformer":
         return SeqModel(cross_layers=cross_layers, pool=pool, **base)
     raise ValueError(f"未知 arch {arch!r}, 可选 {', '.join(ARCHS)}")
@@ -1728,6 +1879,8 @@ def load_checkpoint(path, config):
             m = ITransformerModel(**mcfg)
         elif arch == "tsmixer":
             m = TSMixerModel(**mcfg)
+        elif arch == "dualtimesfield":
+            m = DualTimesFieldModel(**mcfg)
         else:
             raise ValueError(f"checkpoint {path} 含未知 arch {arch!r}")
         sd = {}
@@ -1968,6 +2121,8 @@ def fit_ensemble(accessor, targets, config, log=print):
         swa_states = []
         for ep in range(int(config["epochs"])):
             model.train()
+            if hasattr(model, "set_epoch"):
+                model.set_epoch(ep)
             rng = np.random.default_rng(int(seed) * 100 + ep)
             pick = rng.choice(starts, size=min(int(config["steps"]), len(starts)),
                               replace=False, p=start_p)
