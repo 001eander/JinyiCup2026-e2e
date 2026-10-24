@@ -111,6 +111,7 @@ class FitEnsembleTest(unittest.TestCase):
             loaded, _ = load_checkpoint(path, full_cfg)
         self.assertIsInstance(loaded[0], PatchTSTModel)
         x = torch.from_numpy(feats[:1].transpose(1, 0, 2))
+        models[0].cpu()
         with torch.no_grad():
             a = models[0](x).numpy()
             b = loaded[0](x).numpy()
@@ -155,6 +156,7 @@ class FitEnsembleTest(unittest.TestCase):
         self.assertIsInstance(loaded[0], MasterModel)
         x = torch.from_numpy(feats[:1].transpose(1, 0, 2))
         mkt = torch.from_numpy(market[:1].reshape(1, 1, 1))
+        models[0].cpu()
         with torch.no_grad():
             a = models[0](x, mkt).numpy()
             b = loaded[0](x, mkt).numpy()
@@ -201,6 +203,7 @@ class FitEnsembleTest(unittest.TestCase):
             self.assertIsInstance(loaded[0], cls)
             if arch == "dualtimesfield":
                 self.assertEqual(loaded[0].current_epoch.item(), 3)
+            models[0].cpu()
             with torch.no_grad():
                 a = models[0](x).numpy()
                 b = loaded[0](x).numpy()
