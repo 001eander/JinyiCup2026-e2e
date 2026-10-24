@@ -16,10 +16,16 @@ if REPO not in sys.path:
 
 from tests import stubs  # noqa: E402,F401  (先装桩, 再导入被测模块)
 
-import submission_main as sm  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
 
-HAS_PANDAS = hasattr(sm.pd, "Timestamp")
-HAS_NUMPY = not getattr(sm.np, "__is_stub__", False)
+from jinyicup import bars as sm  # noqa: E402
+from jinyicup import features  # noqa: E402
+from jinyicup.config import TRAIN_CONFIG  # noqa: E402
+from jinyicup.features import _bar_source  # noqa: E402
+
+HAS_PANDAS = hasattr(pd, "Timestamp")
+HAS_NUMPY = not getattr(np, "__is_stub__", False)
 
 
 class _Query:
@@ -189,11 +195,11 @@ class BarSourceTest(unittest.TestCase):
 
         logs = []
         with mock.patch.object(sm.dai, "query", query):
-            source, stamps = sm._bar_source({"bar30m": "val_stock_bar30m",
+            source, stamps = _bar_source({"bar30m": "val_stock_bar30m",
                                              "bar1m": "val_stock_bar1m"},
                                             "2022-01-03 00:00:00",
                                             "2022-01-05 23:59:59",
-                                            sm.TRAIN_CONFIG, logs.append)
+                                            TRAIN_CONFIG, logs.append)
         self.assertEqual(source, "1m")
         self.assertEqual([str(pd.Timestamp(s)) for s in stamps],
                          ["2022-01-04 09:30:00", "2022-01-04 10:00:00"])
@@ -211,11 +217,11 @@ class BarSourceTest(unittest.TestCase):
 
         logs = []
         with mock.patch.object(sm.dai, "query", query):
-            source, stamps = sm._bar_source({"bar30m": "val_stock_bar30m",
+            source, stamps = _bar_source({"bar30m": "val_stock_bar30m",
                                              "bar1m": "val_stock_bar1m"},
                                             "2022-01-03 00:00:00",
                                             "2022-01-05 23:59:59",
-                                            sm.TRAIN_CONFIG, logs.append)
+                                            TRAIN_CONFIG, logs.append)
         self.assertEqual(source, "1m")
         self.assertEqual([str(pd.Timestamp(s)) for s in stamps],
                          ["2022-01-04 09:30:00", "2022-01-04 10:00:00"])

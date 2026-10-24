@@ -18,10 +18,12 @@ from tests import stubs  # noqa: E402,F401  (先装桩, 再导入 numpy)
 
 import numpy as np  # noqa: E402
 
-from submission_main import (  # noqa: E402
+from jinyicup import inference, training  # noqa: E402
+from jinyicup.metrics import (  # noqa: E402
     cross_section_ranks,
     cross_section_zscores,
     section_rank_ic,
+    smooth_scores,
     turnover,
 )
 
@@ -168,6 +170,21 @@ class TurnoverTest(unittest.TestCase):
                        [2.0, 1.0, 5.0])
         self.assertTrue(math.isnan(turnover(scores[:2])))
         self.assertAlmostEqual(turnover(scores), 0.0)
+
+
+class SharedSmoothingTest(unittest.TestCase):
+    def test_training_and_inference_share_one_implementation(self):
+        self.assertIs(training.smooth_scores, smooth_scores)
+        self.assertIs(inference.smooth_scores, smooth_scores)
+
+    @requires_numpy
+    def test_smooth_scores_matches_adjacent_section_rule(self):
+        scores = _rows([1.0, float("nan")], [3.0, 4.0], [5.0, 8.0])
+        got = smooth_scores(scores, 0.25)
+        np.testing.assert_allclose(got[0], scores[0])
+        np.testing.assert_allclose(got[1], [2.5, 4.0])
+        np.testing.assert_allclose(got[2], [4.5, 7.0])
+        np.testing.assert_allclose(scores[1], [3.0, 4.0])
 
 
 if __name__ == "__main__":

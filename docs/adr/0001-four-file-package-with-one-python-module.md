@@ -18,4 +18,4 @@
 
 ## Status
 
-accepted
+superseded by [ADR-0009：模块化 Python 包与多文件提交](0009-modular-package-submission.md)。本文保留单模块方案的历史背景，不再作为当前提交清单。

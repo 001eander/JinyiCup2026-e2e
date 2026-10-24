@@ -185,14 +185,16 @@ landing 页停在"创建工作空间"超过约 15 分钟时,检查控制台和�
 
 点"确定"后,弹窗可能不关闭,也不弹 toast,但请求已经提交。等几秒,用 `/bigapis/alphathon/v1/submissions?...&order_by=-created_at` 或"提交记录"确认新一笔。不要重复点。平台同时只接受有限笔 pending。前两笔未评完时,第三笔可能不入库。每天最多提交 5 次,超限 POST /submissions 返回 403。公榜分数 -1.00000 且五项明细正常是暂时状态,百分位重算后自愈成正常分数(2026-10-24 实测);看到 -1 不要重提,先等。
 
-提交包只有四个文件。每次勾全:
+提交包是 `jinyicup/` 模块化 Python 包加根入口的多文件包,固定 16 个文件。每次按仓库 `docs/submission-files.md` 展开并全选包内文件,包括 `jinyicup/` 的 12 个模块,以及根目录:
 
-- `submission_main.py` —— 唯一的 Python 模块
+- `submission_main.py` —— 平台入口
 - `e2e_predict.ipynb` —— 提交 Notebook
 - `transformer_model.json` —— checkpoint(权重,被 .gitignore 排除)
-- `config.json` —— 超参
+- `config.json` —— 默认提交超参
 
-平台加载 checkpoint 后只做推理,从不重训。评分入口是 `main(datasources, start_date, end_date)`。它只读 checkpoint 和 `config.json`。仓库里的 `train_and_save` 是训练入口,只为复现和合规检查存在。评分时不会调用它。不要为了"让平台重训"去改推理路径。checkpoint 与 config 不一致时,加载会抛 `ValueError`。换权重必须同时换 config。
+提交前在仅含提交文件的干净目录执行 `python -c "import jinyicup.api; import submission_main"` 做 clean import,并核对 16 个文件全部勾选。平台加载 checkpoint 后只做推理,从不重训。评分入口是 `main(datasources, start_date, end_date)`。它只读 checkpoint 和 `config.json`。仓库里的 `train_and_save` 是训练入口,只为复现和合规检查存在。评分时不会调用它。不要为了"让平台重训"去改推理路径。checkpoint 与 config 不一致时,加载会抛 `ValueError`。换权重必须同时换 config。
+
+提交后将 submission id、代码 commit 和公榜明细登记到 `docs/submissions.md`;实验结论与跨实验索引登记到 `docs/note.md` 及对应 `docs/experiments/` 专页。
 
 填写描述时,开头写提交的日期时间(例如 `2026-10-17 21:28`),后面写本次改动。这样便于在提交记录里区分版本。
 

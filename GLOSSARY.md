@@ -64,3 +64,20 @@ _Avoid_: 换手率
 
 **factor**：
 提交表的分数列名。规则页写的是 `score`，实测平台按 `factor` 处理。
+
+## 实验与提交
+
+**实验记录**：
+一次训练、推理或结构迭代的专页，位于 `docs/experiments/`。以运行 JSON 为依据，记录 config/hash、commit、区间、种子、产物、各口径指标、结论和下一步；`docs/note.md` 只索引，不代替专页。
+_Avoid_: 把所有实验流水重新堆进 note
+
+**submission id**：
+平台为一次代码提交生成的标识。提交流水必须单独登记，不能与代码 commit 混用；历史未记录时明确写“未记录”。
+_Avoid_: 提交哈希（与 commit 混淆时）
+
+**commit**：
+实验或提交对应代码的 Git 版本标识。与 submission id 分栏记录，不能根据短哈希、版本名或提交结果猜测。
+
+**提交包**：
+平台一次提交所勾选的完整文件集合。当前由 `jinyicup/` 的 12 个模块和根目录 `submission_main.py`、`e2e_predict.ipynb`、`transformer_model.json`、`config.json` 组成，共 16 个文件；固定清单见 `docs/submission-files.md`。
+_Avoid_: 四文件包、单 Python 模块（旧方案）

@@ -20,4 +20,4 @@ Single-context: root `GLOSSARY.md` + `docs/adr/`. See `docs/agents/domain.md`.
 
 ### Experiment log
 
-Take notes in `docs/note.md` for every experiment or iteration. Every model attempt and its results (local val metrics, public leaderboard scores, submission id) goes in `docs/note.md`. Record each trained or submitted variant there so later iterations can reuse the comparisons instead of re-running them.
+Record every experiment or iteration in a dedicated `docs/experiments/` page, using `_template.md`. The run JSON is the source of truth for configuration and results; preserve its path/hash, code commit, intervals, seeds, artifacts, metrics and negative conclusions. Record every public submission and its submission id, commit and scores in `docs/submissions.md`. Keep `docs/note.md` as a short human-readable index of metric conventions, current best, recent candidates, cross-experiment conclusions and links only. Use `configs/experiments/` for experiment configs; root `config.json` remains the default submission config.

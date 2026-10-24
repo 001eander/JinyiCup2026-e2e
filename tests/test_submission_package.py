@@ -1,4 +1,4 @@
-"""提交包形状: 一个 Python 模块、四项公开接口、Notebook 只依赖它。
+"""提交包形状: 多文件源码包、四项薄入口公开接口、Notebook 只依赖薄入口。
 
 源码与 JSON 检查用例在没有 numpy/pandas/torch/dai 的解释器里也跑; 桩只用于导入
 submission_main。
@@ -31,6 +31,12 @@ PUBLIC = ["main", "train_and_save", "MODEL_PATH", "TRAIN_CONFIG"]
 ROOT_MODULES = {"submission_main.py"}
 DEV_SCRIPTS = {"train_dev.py"}
 NOTEBOOK_IMPORTS = {"os", "submission_main", "bigmodule"}
+PACKAGE = os.path.join(REPO, "jinyicup")
+PACKAGE_MODULES = {
+    "__init__.py", "api.py", "bars.py", "checkpoint.py", "config.py",
+    "datasources.py", "features.py", "inference.py", "metrics.py", "models.py",
+    "targets.py", "training.py",
+}
 
 
 class ModuleShapeTest(unittest.TestCase):
@@ -45,8 +51,42 @@ class ModuleShapeTest(unittest.TestCase):
         found = {name for name in os.listdir(SCRIPTS) if name.endswith(".py")}
         self.assertEqual(found, DEV_SCRIPTS)
 
+    def test_package_contains_exactly_the_source_modules(self):
+        found = {name for name in os.listdir(PACKAGE) if name.endswith(".py")}
+        self.assertEqual(found, PACKAGE_MODULES)
+
+    def test_entry_is_only_four_reexports_and_all(self):
+        with open(os.path.join(REPO, "submission_main.py"), encoding="utf-8") as fh:
+            tree = ast.parse(fh.read())
+        statements = [node for node in tree.body if not isinstance(node, ast.Expr)]
+        self.assertEqual(len(statements), 2)
+        self.assertIsInstance(statements[0], ast.ImportFrom)
+        self.assertEqual(statements[0].module, "jinyicup")
+        self.assertEqual({alias.name for alias in statements[0].names}, set(PUBLIC))
+        self.assertIsInstance(statements[1], ast.Assign)
+
+    def test_relative_import_closure_stays_inside_package(self):
+        imported = set()
+        for name in PACKAGE_MODULES:
+            with open(os.path.join(PACKAGE, name), encoding="utf-8") as fh:
+                tree = ast.parse(fh.read())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.level:
+                    self.assertEqual(node.level, 1, f"{name} 使用了包外相对导入")
+                    self.assertIn(node.module + ".py", PACKAGE_MODULES)
+                    imported.add(node.module + ".py")
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertFalse(alias.name.startswith("jinyicup"),
+                                         f"{name} 混用了绝对包导入")
+        self.assertEqual(imported, PACKAGE_MODULES - {"__init__.py"})
+
     def test_module_takes_data_only_from_datasources(self):
-        src = inspect.getsource(sm)
+        sources = [inspect.getsource(sm)]
+        for name in PACKAGE_MODULES:
+            with open(os.path.join(PACKAGE, name), encoding="utf-8") as fh:
+                sources.append(fh.read())
+        src = "\n".join(sources)
         for forbidden in ("os.environ", "JYC_"):
             with self.subTest(token=forbidden):
                 self.assertNotIn(forbidden, src)

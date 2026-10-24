@@ -15,6 +15,7 @@
 """
 
 import argparse
+import json
 import os
 import sys
 
@@ -34,15 +35,17 @@ DEV_DATASOURCES = {
 def main(argv=None):
     parser = argparse.ArgumentParser(description="开发用训练 + 验证区间因子输出")
     parser.add_argument("--config", default=None,
-                        help="config.json 路径; 省略时用模块同目录的 config.json")
+                        help="config.json 路径; 省略时用提交根目录的 config.json")
     parser.add_argument("--checkpoint", default=None,
-                        help="checkpoint 路径; 省略时写 submission_main.MODEL_PATH")
+                        help="checkpoint 路径; 省略时写 jinyicup.MODEL_PATH")
     parser.add_argument("--factor-csv", default=os.path.join(REPO, "artifacts", "factor_val.csv"))
     parser.add_argument("--val-start", default=None, help="覆盖 config 的 val_start")
     parser.add_argument("--val-end", default=None, help="覆盖 config 的 val_end")
+    parser.add_argument("--metrics-json", default=None,
+                        help="可选: 写出本次训练与因子输出的元数据 JSON")
     args = parser.parse_args(argv)
 
-    import submission_main as sm
+    import jinyicup as sm
 
     cfg = sm.TRAIN_CONFIG if args.config is None else sm.load_config(args.config)
     val_start = args.val_start or cfg["val_start"]
@@ -59,6 +62,25 @@ def main(argv=None):
     factor.to_csv(args.factor_csv, index=False)
     n_sections = factor["date"].nunique()
     print(f"factor -> {args.factor_csv} rows={len(factor)} sections={n_sections}")
+    if args.metrics_json:
+        _, payload = sm.load_checkpoint(checkpoint, cfg)
+        config_path = args.config or sm.CONFIG_PATH
+        report = {
+            "config_path": os.path.abspath(config_path),
+            "config_hash": sm.config_hash(cfg),
+            "checkpoint": os.path.abspath(checkpoint),
+            "factor_csv": os.path.abspath(args.factor_csv),
+            "val_start": val_start,
+            "val_end": val_end,
+            "checkpoint_metrics": payload.get("metrics", {}),
+            "rows": len(factor),
+            "sections": n_sections,
+        }
+        metrics_dir = os.path.dirname(os.path.abspath(args.metrics_json))
+        os.makedirs(metrics_dir, exist_ok=True)
+        with open(args.metrics_json, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
     return factor
 
 

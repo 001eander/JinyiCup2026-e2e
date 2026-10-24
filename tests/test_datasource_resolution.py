@@ -20,7 +20,8 @@ if REPO not in sys.path:
 
 from tests import stubs  # noqa: E402,F401  (先装桩, 再导入被测模块)
 
-import submission_main as sm  # noqa: E402
+from jinyicup import datasources as sm  # noqa: E402
+from jinyicup.config import TRAIN_CONFIG  # noqa: E402
 
 
 class ResolveTableTest(unittest.TestCase):
@@ -141,7 +142,7 @@ class SectionFrameTest(unittest.TestCase):
         with mock.patch.object(sm.dai, "query", query), \
                 mock.patch.object(sm.pd, "to_datetime", lambda v: v, create=True):
             sm.section_frame(datasources, "2022-01-03 00:00:00", "2022-01-05 23:59:59",
-                             instruments, sm.TRAIN_CONFIG if cfg is None else cfg)
+                             instruments, TRAIN_CONFIG if cfg is None else cfg)
         return captured
 
     def test_pool_falls_back_to_metadata_table(self):
@@ -160,7 +161,7 @@ class SectionFrameTest(unittest.TestCase):
         self.assertEqual(captured["filters"]["instrument"], ["000001"])
 
     def test_pool_key_comes_from_config(self):
-        cfg = dict(sm.TRAIN_CONFIG)
+        cfg = dict(TRAIN_CONFIG)
         cfg["datasources"] = dict(cfg["datasources"], instruments="pool")
         captured = self._run({"pool": "val_pool"}, cfg=cfg)
         self.assertIn("val_pool", captured["sql"])

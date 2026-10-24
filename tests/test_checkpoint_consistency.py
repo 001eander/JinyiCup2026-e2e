@@ -16,7 +16,8 @@ if REPO not in sys.path:
 
 from tests import stubs  # noqa: E402,F401  (先装桩, 再导入被测模块)
 
-import submission_main as sm  # noqa: E402
+from jinyicup import config as sm  # noqa: E402
+from jinyicup.features import feature_names  # noqa: E402
 
 CHECKPOINT = "artifacts/transformer_model.json"
 
@@ -36,7 +37,7 @@ class ConfigFileTest(unittest.TestCase):
         cfg = sm.load_config(os.path.join(REPO, "config.json"))
         self.assertEqual(cfg["features"], sm.TRAIN_CONFIG["features"])
         # 特征清单是 feature_names 的子集即可; 全量覆盖的写法在新特征加入后会误伤。
-        self.assertTrue(set(cfg["features"]) <= set(sm.feature_names()))
+        self.assertTrue(set(cfg["features"]) <= set(feature_names()))
         self.assertEqual(cfg["section_times"], sm.TRAIN_CONFIG["section_times"])
 
     def test_config_hash_is_canonical(self):

@@ -55,7 +55,7 @@
 - `main(datasources, start_date, end_date)` 完成全部计算,输出且仅输出 `date / instrument / factor` 三列。赛事介绍文字写的是 `score`,但官方 demo 和已成功评分的提交都用 `factor`,平台按 `factor` 处理
 - `date` 必须是约定的 30 分钟采样时点(精确到分钟);每个截面缺失率不超过 40%;不得有重复键、inf 或未来时间
 - 验证集环境没有正式行情表的权限: `datasources` 里的表名是唯一数据来源,禁止在代码里写死 `cpt_jyc_2026_stock_bar1m` / `bar30m` / `vwap`。解析不到时应显式报错,不要回退到正式表名。股票池表 `cpt_jyc_2026_instruments` 官方 demo 直接查询,可作为元数据回退
-- 提交包只有四个文件:`submission_main.py`、`e2e_predict.ipynb`、`transformer_model.json`、`config.json`。checkpoint 是 JSON 文本,不超过 50MB;config 是超参的唯一来源,checkpoint 里带着训练时那份快照,任何一项对不上加载就报错
+- 提交包为模块化多文件包:`jinyicup/` 下 12 个 Python 模块,加根目录 `submission_main.py`、`e2e_predict.ipynb`、`transformer_model.json`、`config.json`,共 16 个文件。固定清单见仓库 `docs/submission-files.md`,每次必须全选;提交前在干净目录验证 `import jinyicup.api` 和 `import submission_main`。checkpoint 是 JSON 文本,不超过 50MB;config 是超参的唯一来源,checkpoint 里带着训练时那份快照,任何一项对不上加载就报错
 - 平台加载随包提交的 checkpoint 后只做推理,从不重训(ADR-0005)。`train_and_save` 只在本地和开发容器里跑,用于复现与合规检查:冻结后不许改代码、参数、依赖、随机种子,训练入口必须自成一体、可复现
 
 ## jyc_eval 的用法与坑
@@ -74,4 +74,4 @@
 
 ## 成绩基线
 
-各版本提交的公榜成绩与本地指标记录在仓库 `docs/note.md`。
+各版本提交的公榜成绩与 submission id、commit 记录在仓库 `docs/submissions.md`;指标口径、当前最佳和跨实验结论见 `docs/note.md`,单次实验细节见 `docs/experiments/` 专页。

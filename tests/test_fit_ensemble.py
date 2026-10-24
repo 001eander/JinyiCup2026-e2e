@@ -18,11 +18,18 @@ if REPO not in sys.path:
 from tests import stubs  # noqa: E402,F401  (先装桩, 再导入被测模块)
 
 import numpy as np  # noqa: E402
+import torch  # noqa: E402
 
-import submission_main as sm  # noqa: E402
+from jinyicup.api import main  # noqa: E402
+from jinyicup.checkpoint import load_checkpoint, save_checkpoint  # noqa: E402
+from jinyicup.models import (  # noqa: E402
+    DualTimesFieldModel, FttModel, ITransformerModel, MasterModel, PatchTSTModel,
+    SeqModel, TcnModel, TSMixerModel,
+)
+from jinyicup.training import fit_ensemble, train_and_save  # noqa: E402
 
 NUMPY_IS_STUB = bool(getattr(np, "__is_stub__", False))
-TORCH_IS_STUB = not hasattr(sm.torch, "manual_seed")
+TORCH_IS_STUB = not hasattr(torch, "manual_seed")
 requires_real = unittest.skipIf(NUMPY_IS_STUB or TORCH_IS_STUB, "需要真实的 numpy/pandas/torch")
 
 SECTIONS, NAMES, N_FEAT, SEQ = 20, 55, 2, 2
@@ -60,7 +67,7 @@ class FitEnsembleTest(unittest.TestCase):
                "weight_decay": 1e-4, "w_mse": 1.0, "w_to": 0.3, "epochs": 1,
                "steps": 2, "ksec": 2, "lr": 1e-3, "seeds": [0], "features": ["f0", "f1"]}
 
-        models, metrics = sm.fit_ensemble(accessor, targets, cfg, log=lambda *a, **k: None)
+        models, metrics = fit_ensemble(accessor, targets, cfg, log=lambda *a, **k: None)
 
         self.assertEqual(len(models), 1)
         self.assertEqual(metrics["n_val_sections"], 4)
@@ -89,10 +96,10 @@ class FitEnsembleTest(unittest.TestCase):
                "weight_decay": 1e-4, "w_mse": 1.0, "w_to": 0.3, "epochs": 1,
                "steps": 2, "ksec": 2, "lr": 1e-3, "seeds": [0], "features": ["f0", "f1"]}
 
-        models, metrics = sm.fit_ensemble(accessor, targets, cfg, log=lambda *a, **k: None)
+        models, metrics = fit_ensemble(accessor, targets, cfg, log=lambda *a, **k: None)
 
         self.assertEqual(len(models), 1)
-        self.assertIsInstance(models[0], sm.PatchTSTModel)
+        self.assertIsInstance(models[0], PatchTSTModel)
         self.assertTrue(math.isfinite(metrics["val_ir"]))
 
         # 存读一圈后结构按 arch 分发, 预测逐元素一致 (fp16 编码内)。
@@ -100,11 +107,11 @@ class FitEnsembleTest(unittest.TestCase):
                     "section_times": ["09:30", "10:00"]}
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "m.json")
-            sm.save_checkpoint(models, path, full_cfg, metrics)
-            loaded, _ = sm.load_checkpoint(path, full_cfg)
-        self.assertIsInstance(loaded[0], sm.PatchTSTModel)
-        x = sm.torch.from_numpy(feats[:1].transpose(1, 0, 2))
-        with sm.torch.no_grad():
+            save_checkpoint(models, path, full_cfg, metrics)
+            loaded, _ = load_checkpoint(path, full_cfg)
+        self.assertIsInstance(loaded[0], PatchTSTModel)
+        x = torch.from_numpy(feats[:1].transpose(1, 0, 2))
+        with torch.no_grad():
             a = models[0](x).numpy()
             b = loaded[0](x).numpy()
         np.testing.assert_allclose(a, b, rtol=1e-2, atol=1e-3)
@@ -132,10 +139,10 @@ class FitEnsembleTest(unittest.TestCase):
                "steps": 2, "ksec": 2, "lr": 1e-3, "seeds": [0],
                "features": ["ret1", "f0"]}
 
-        models, metrics = sm.fit_ensemble(accessor, targets, cfg, log=lambda *a, **k: None)
+        models, metrics = fit_ensemble(accessor, targets, cfg, log=lambda *a, **k: None)
 
         self.assertEqual(len(models), 1)
-        self.assertIsInstance(models[0], sm.MasterModel)
+        self.assertIsInstance(models[0], MasterModel)
         self.assertEqual(models[0].cfg["market_feat"], 1)
         self.assertTrue(math.isfinite(metrics["val_ir"]))
 
@@ -143,12 +150,12 @@ class FitEnsembleTest(unittest.TestCase):
                     "section_times": ["09:30", "10:00"]}
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "m.json")
-            sm.save_checkpoint(models, path, full_cfg, metrics)
-            loaded, _ = sm.load_checkpoint(path, full_cfg)
-        self.assertIsInstance(loaded[0], sm.MasterModel)
-        x = sm.torch.from_numpy(feats[:1].transpose(1, 0, 2))
-        mkt = sm.torch.from_numpy(market[:1].reshape(1, 1, 1))
-        with sm.torch.no_grad():
+            save_checkpoint(models, path, full_cfg, metrics)
+            loaded, _ = load_checkpoint(path, full_cfg)
+        self.assertIsInstance(loaded[0], MasterModel)
+        x = torch.from_numpy(feats[:1].transpose(1, 0, 2))
+        mkt = torch.from_numpy(market[:1].reshape(1, 1, 1))
+        with torch.no_grad():
             a = models[0](x, mkt).numpy()
             b = loaded[0](x, mkt).numpy()
         np.testing.assert_allclose(a, b, rtol=1e-2, atol=1e-3)
@@ -174,13 +181,13 @@ class FitEnsembleTest(unittest.TestCase):
                     "section_times": ["09:30", "10:00"]}
         # 推理时成员的窗口总是按自己的 seq_len 切片; 这里也喂满 SEQ 根 bar,
         # itransformer 的 Linear(seq_len) 嵌入不允许更短的窗口。
-        x = sm.torch.from_numpy(feats[:SEQ].transpose(1, 0, 2))
-        for arch, cls in (("tcn", sm.TcnModel), ("ftt", sm.FttModel),
-                          ("itransformer", sm.ITransformerModel),
-                          ("tsmixer", sm.TSMixerModel),
-                          ("dualtimesfield", sm.DualTimesFieldModel)):
+        x = torch.from_numpy(feats[:SEQ].transpose(1, 0, 2))
+        for arch, cls in (("tcn", TcnModel), ("ftt", FttModel),
+                          ("itransformer", ITransformerModel),
+                          ("tsmixer", TSMixerModel),
+                          ("dualtimesfield", DualTimesFieldModel)):
             cfg = dict(base, arch=arch)
-            models, metrics = sm.fit_ensemble(accessor, targets, cfg,
+            models, metrics = fit_ensemble(accessor, targets, cfg,
                                               log=lambda *a, **k: None)
             self.assertEqual(len(models), 1)
             self.assertIsInstance(models[0], cls)
@@ -189,21 +196,21 @@ class FitEnsembleTest(unittest.TestCase):
                 models[0].set_epoch(3)
             with tempfile.TemporaryDirectory() as tmp:
                 path = os.path.join(tmp, "m.json")
-                sm.save_checkpoint(models, path, full_cfg, metrics)
-                loaded, _ = sm.load_checkpoint(path, full_cfg)
+                save_checkpoint(models, path, full_cfg, metrics)
+                loaded, _ = load_checkpoint(path, full_cfg)
             self.assertIsInstance(loaded[0], cls)
             if arch == "dualtimesfield":
                 self.assertEqual(loaded[0].current_epoch.item(), 3)
-            with sm.torch.no_grad():
+            with torch.no_grad():
                 a = models[0](x).numpy()
                 b = loaded[0](x).numpy()
             atol = 0.02 if arch == "dualtimesfield" else 1e-3
             np.testing.assert_allclose(a, b, rtol=1e-2, atol=atol)
 
     def _tiny_models(self):
-        seq = sm.SeqModel(n_feat=2, seq_len=2, d_model=8, nhead=2, nlayers=1,
+        seq = SeqModel(n_feat=2, seq_len=2, d_model=8, nhead=2, nlayers=1,
                           dropout=0.0)
-        pat = sm.PatchTSTModel(n_feat=2, seq_len=4, d_model=8, nhead=2, nlayers=1,
+        pat = PatchTSTModel(n_feat=2, seq_len=4, d_model=8, nhead=2, nlayers=1,
                                dropout=0.0, patch_len=2, patch_stride=2)
         return seq, pat
 
@@ -213,9 +220,9 @@ class FitEnsembleTest(unittest.TestCase):
                "section_times": ["09:30", "10:00"]}
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "m.json")
-            sm.save_checkpoint([seq, pat], path, cfg, {})
-            loaded, _ = sm.load_checkpoint(path, cfg)
-        self.assertEqual([type(m) for m in loaded], [sm.SeqModel, sm.PatchTSTModel])
+            save_checkpoint([seq, pat], path, cfg, {})
+            loaded, _ = load_checkpoint(path, cfg)
+        self.assertEqual([type(m) for m in loaded], [SeqModel, PatchTSTModel])
         self.assertEqual([int(m.cfg["seq_len"]) for m in loaded], [2, 4])
 
     def test_member_seq_len_over_config_raises(self):
@@ -224,21 +231,21 @@ class FitEnsembleTest(unittest.TestCase):
                "section_times": ["09:30", "10:00"]}
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "m.json")
-            sm.save_checkpoint([seq, pat], path, cfg, {})
+            save_checkpoint([seq, pat], path, cfg, {})
             with self.assertRaises(ValueError) as ctx:
-                sm.load_checkpoint(path, cfg)
+                load_checkpoint(path, cfg)
         self.assertIn("seq_len", str(ctx.exception))
 
     def test_member_n_feat_over_config_raises(self):
-        seq = sm.SeqModel(n_feat=3, seq_len=2, d_model=8, nhead=2, nlayers=1,
+        seq = SeqModel(n_feat=3, seq_len=2, d_model=8, nhead=2, nlayers=1,
                           dropout=0.0)
         cfg = {"features": ["f0", "f1"], "seq_len": 2,
                "section_times": ["09:30", "10:00"]}
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "m.json")
-            sm.save_checkpoint([seq], path, cfg, {})
+            save_checkpoint([seq], path, cfg, {})
             with self.assertRaises(ValueError) as ctx:
-                sm.load_checkpoint(path, cfg)
+                load_checkpoint(path, cfg)
         self.assertIn("特征数", str(ctx.exception))
 
 
@@ -248,13 +255,13 @@ TRAINING_TOKENS = ("for ep", "for epoch", "loss.backward", "AdamW",
 
 class TrainAndSaveHasNoLoopTest(unittest.TestCase):
     def test_train_and_save_delegates_to_fit_ensemble(self):
-        src = inspect.getsource(sm.train_and_save)
+        src = inspect.getsource(train_and_save)
         for forbidden in TRAINING_TOKENS:
             self.assertNotIn(forbidden, src)
         self.assertIn("fit_ensemble", src)
 
     def test_main_never_trains(self):
-        src = inspect.getsource(sm.main)
+        src = inspect.getsource(main)
         for forbidden in TRAINING_TOKENS + ("fit_ensemble", "train_and_save"):
             self.assertNotIn(forbidden, src)
 
