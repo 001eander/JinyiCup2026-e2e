@@ -1,8 +1,5 @@
 {
-  "arch": "patchtst",
   "seq_len": 40,
-  "patch_len": 2,
-  "patch_stride": 2,
   "d_model": 96,
   "nhead": 4,
   "nlayers": 3,
@@ -10,7 +7,7 @@
   "weight_decay": 0.0001,
   "w_mse": 1.0,
   "w_to": 0.3,
-  "epochs": 12,
+  "epochs": 20,
   "steps": 600,
   "ksec": 8,
   "lr": 0.001,
@@ -120,7 +117,15 @@
     "vrat5",
     "trend5",
     "first5",
-    "range5"
+    "range5",
+    "m1ofi",
+    "m1ofistd",
+    "m1svr",
+    "m1impact",
+    "m1rskew",
+    "m1upvr",
+    "m1vend",
+    "m1amtacc"
   ],
   "datasources": {
     "bar30m": "bar30m",
@@ -131,6 +136,7 @@
   "cross_layers": 0,
   "pool": "mean",
   "feat_drop": 0.05,
-  "swa_epochs": 4,
-  "bag_frac": 0.8
+  "swa_epochs": 6,
+  "bag_frac": 0.8,
+  "smooth_w": 0.2
 }
