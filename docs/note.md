@@ -11,11 +11,13 @@
 
 ## 当前最佳
 
-已记录公榜最高为 **0.71843**：`ep20+wto06+fine+tcn` 20 模型 + `smooth_w=0.2`，submission id `03e3a78d`，commit 未记录。完整五项指标见 [`docs/submissions.md`](submissions.md)。
+私榜已公布，最终成绩：账号「今天晚上吃显卡」混合榜 **第 18 / 57**，用于评分的模型是勾选的 `4a3c4eab`（ens5 25 模型 + `smooth_w=0.2`，私榜 0.49383、公榜 0.67564）。
+
+公榜历史最高为 **0.71843**：`ep20+wto06+fine+tcn` 20 模型 + `smooth_w=0.2`，submission id `03e3a78d`，commit 未记录；该提交未被选为私榜最终模型。完整指标与最终成绩见 [`docs/submissions.md`](submissions.md)。
 
 ## 近期候选
 
-- `ens5` 25 模型（`ens4+m1`，92 特征）+ `smooth_w=0.2`：submission id `4a3c4eab`，公榜 0.67564；m1 成员在平台上没有净增益。
+- `ens5` 25 模型（`ens4+m1`，92 特征）+ `smooth_w=0.2`：submission id `4a3c4eab`，公榜 0.67564、**私榜 0.49383（最终评分模型）**；m1 成员在平台上没有净增益（IC/换手微差抵消了 IR 微升）。
 - DualTimesField 5 种子：本地 IC 低于 `ep20sm`，IR 略高且换手更高，首轮不进入集成、不提交公榜。详见 [2026-10-24 DualTimesField](experiments/2026-10-24-dualtimesfield.md)。
 - 模块化提交包：仅结构重构，未重训、未公榜；96 项真实依赖测试和干净目录合成推理已通过。详见 [2026-10-24 modular refactor](experiments/2026-10-24-modular-refactor.md)。
 
@@ -26,6 +28,7 @@
 - `patchtst`、`tcn` 等架构集成曾带来微升，但 FTT、MASTER、TSMixer、iTransformer、resid 与 MASTER 混合方向均未形成可用增益。
 - 代理风格中性化会显著降低 IC；模型可从残差标签重建风格暴露，标签残差化不是有效的中性化替代。
 - 提交时按 [`docs/submission-files.md`](submission-files.md) 全选多文件包，并做 clean import；平台只加载 checkpoint 推理，不会重训。
+- 最终名次按私榜定：私榜相对公榜普遍走弱，本账号私榜 0.49383 vs 公榜最高的 0.71843，靠勾选稳健的 `4a3c4eab` 拿到综合第 18；私榜只公布一次，选择截止后无法更改。
 
 ## 实验专页
 
